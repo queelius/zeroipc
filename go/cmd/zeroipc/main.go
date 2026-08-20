@@ -453,18 +453,26 @@ func cmdArray(args []string) error {
 	offset := int(entry.Offset)
 	data := mem.Data()
 	capacity := binary.LittleEndian.Uint64(data[offset:])
+	elemSize := int(binary.LittleEndian.Uint64(data[offset+8:]))
 
 	fmt.Printf("Array: %s\n", arrayName)
 	fmt.Printf("  Offset:   %d\n", entry.Offset)
 	fmt.Printf("  Size:     %d bytes\n", entry.Size)
 	fmt.Printf("  Capacity: %d elements\n", capacity)
+	fmt.Printf("  ElemSize: %d bytes\n", elemSize)
 
+	/*
+		typedef struct {
+			uint64_t capacity;
+			uint64_t elem_size;
+		} array_header_t;
+	*/
 	// Calculate element size
-	headerSize := 8
-	dataSize := int(entry.Size) - headerSize
+	headerSize := 16
+	//dataSize := int(entry.Size) - headerSize
 	if capacity > 0 {
-		elemSize := dataSize / int(capacity)
-		fmt.Printf("  Elem Size: %d bytes\n", elemSize)
+		// elemSize := dataSize / int(capacity)
+		// fmt.Printf("  Elem Size: %d bytes\n", elemSize)
 
 		// Show first few elements as hex
 		maxShow := 10

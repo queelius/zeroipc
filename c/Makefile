@@ -33,7 +33,9 @@ $(LIB): $(OBJECTS)
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(FFI_SO): $(SRC_DIR)/ffi.c
+$(OBJ_DIR)/stack.o: $(SRC_DIR)/stack_algo.h
+
+$(FFI_SO): $(SRC_DIR)/ffi.c $(SRC_DIR)/stack_algo.h
 	$(CC) $(CFLAGS) -fPIC -shared $< -o $@
 
 shared: dirs $(FFI_SO)

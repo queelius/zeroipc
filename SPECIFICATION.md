@@ -1,4 +1,4 @@
-# ZeroIPC Shared Memory Format Specification v2.0
+# ZeroIPC Shared Memory Format Specification v3.0
 
 ## Overview
 
@@ -35,7 +35,7 @@ ZeroIPC defines a binary format for data structures in shared memory that can be
 ```c
 struct TableHeader {
     uint32_t magic;         // 0x00: Magic number 0x5A49504D ('ZIPM')
-    uint32_t version;       // 0x04: Format version (currently 2)
+    uint32_t version;       // 0x04: Format version (currently 3)
     uint32_t entry_count;   // 0x08: Number of active entries
     uint32_t max_entries;   // 0x0C: Maximum table entries (0 = implementation default)
     uint64_t memory_size;   // 0x10: Total size of shared memory segment
@@ -94,21 +94,59 @@ written by a pre-amendment implementation and is unsafe near wraparound).
 The Stack has no such constraint: its `top` field is a bounded index, not
 a modular counter.
 
-### Stack Structure (4-State CAS Lock-free)
+### Stack Structure (Treiber, Lock-free)
 ```c
 struct StackHeader {
-    atomic_int32_t top;         // 0x00: Top index (-1 when empty)
-    uint32_t capacity;          // 0x04: Number of slots
-    uint32_t elem_size;         // 0x08: Element size in bytes
-    uint32_t reserved;          // 0x0C: Padding so the data array is 8-aligned (format v2)
+    atomic_uint64_t head;       // 0x00: Item list:      (tag << 32) | node index
+    atomic_uint64_t free;       // 0x08: Free-node list: (tag << 32) | node index
+    uint32_t capacity;          // 0x10: Number of nodes, in [1, 2^31 - 1]
+    uint32_t elem_size;         // 0x14: Element size in bytes
+    atomic_int32_t count;       // 0x18: Number of items (see below)
+    uint32_t reserved;          // 0x1C: Zero
 };
-// Followed by: capacity * elem_size bytes of data
-// Followed by: padding to the next 8-byte boundary (format v2)
-// Followed by: capacity * 4 bytes of per-slot state (atomic_uint32_t)
-//   States: EMPTY(0) -> WRITING(1) -> READY(2) -> READING(3) -> EMPTY(0)
-// State array offset (from header): 16 + align8(capacity * elem_size)
-// Total size: 16 + align8(capacity * elem_size) + capacity * 4
+// Followed by: capacity * elem_size bytes of data (node i's payload at 32 + i * elem_size)
+// Followed by: padding to the next 8-byte boundary
+// Followed by: capacity * 4 bytes of links (atomic_uint32_t next[capacity])
+// Link array offset (from header): 32 + align8(capacity * elem_size)
+// Total size: 32 + align8(capacity * elem_size) + capacity * 4
 ```
+
+Nodes are linked by index through `next`. `head` and `free` are Treiber
+lists over the same nodes: `head` holds the items, top first; `free` holds
+the unused nodes. The low 32 bits of a list word are the first node's index,
+with `NIL = 0xFFFFFFFF` for an empty list; the high 32 bits are a tag that
+every successful CAS on that word increments, so a node removed and
+re-inserted between one peer's load and its CAS cannot pass for an
+unchanged list (ABA). The tag wraps modulo 2^32.
+
+**Initial state.** `next[i] = i + 1` for `i < capacity - 1`,
+`next[capacity - 1] = NIL`, `head = NIL` (tag 0), `free = 0` (tag 0),
+`count = 0`. The creator writes `free` last, with release ordering.
+
+**Operations.** All implementations perform exactly these steps:
+
+- *take(list)*: load the list word `w` (acquire); if its index is `NIL` the
+  list is empty; otherwise read `next[index(w)]` and CAS the word from `w` to
+  `(tag(w) + 1) << 32 | next[index(w)]` (acq_rel). Retry on failure.
+- *give(list, n)*: load the list word `w`; store `next[n] = index(w)`; CAS
+  the word from `w` to `(tag(w) + 1) << 32 | n` (release). Retry on failure.
+- *push(v)*: `n = take(free)` (`NIL` means full); increment `count`; write
+  `v` into node `n`'s payload; `give(head, n)`.
+- *pop()*: `n = take(head)` (`NIL` means empty); copy node `n`'s payload;
+  decrement `count`; `give(free, n)`.
+- *top()*: load `head` (acquire); copy that node's payload; acquire fence;
+  re-load `head`; if it is unchanged (tag included) the copy is valid,
+  otherwise retry.
+
+`count` is incremented before an item is linked and decremented after it is
+unlinked, so it never undercounts; under concurrency it may include items
+whose push or pop is in flight. Emptiness and fullness are read from the
+list words, not from `count`.
+
+**Crash behaviour.** No operation waits for another. A peer that dies
+between its take and its give holds one node that is on neither list: the
+stack loses that node's capacity (and, mid-pop, its item) and remains
+consistent for every other peer.
 
 ### Semaphore Structure (Lock-free)
 ```c
@@ -357,7 +395,7 @@ struct SignalState {
 - T must be trivially copyable
 - Common types: int, double, fixed-size structs
 
-## Alignment Requirements (format v2)
+## Alignment Requirements
 
 - Each structure base is allocated on an 8-byte boundary; `next_offset` in the
   Table Header includes any padding needed for this.
@@ -366,7 +404,7 @@ struct SignalState {
   atomic side-array that follows a data block is placed at
   `align8(header_size + elem_size * capacity)`, where
   `align8(n) = (n + 7) & ~7`. This guarantees that data elements and the
-  `atomic_uint32_t` side-arrays (queue sequence numbers, stack slot states) are
+  `atomic_uint32_t` side-arrays (queue sequence numbers, stack links) are
   naturally aligned regardless of element size. This is required for correct
   atomic operations and to avoid undefined behavior on strict-alignment targets.
 - **Element alignment is guaranteed up to 8 bytes only.** Element types whose
@@ -388,7 +426,7 @@ struct SignalState {
 
 ```text
 Offset   Size    Content
-0x0000   32      Table Header (magic=0x5A49504D, version=2, entries=2, max=64, mem_size=0x10000, next=0x1000)
+0x0000   32      Table Header (magic=0x5A49504D, version=3, entries=2, max=64, mem_size=0x10000, next=0x1000)
 0x0020   48      Entry 0: name="sensor_data", offset=0x1000, size=0x2008
 0x0050   48      Entry 1: name="event_queue", offset=0x3008, size=0x0410
 ...
@@ -400,6 +438,14 @@ Offset   Size    Content
 ```
 
 ## Version History
+
+- v3.0: the Stack becomes a Treiber stack (two tagged lists over a node
+  array, see the Stack section). The v2 Stack reserved a slot by moving
+  `top`, then waited on a per-slot state machine; a peer descheduled or
+  dead between those steps could stall others or orphan items above `top`.
+  The header grows from 16 to 32 bytes and the per-slot state array becomes
+  a link array. Table format `version` is bumped from 2 to 3; v2 segments
+  are rejected.
 
 - v2.0 amendment (2026-07-10): queue capacity MUST be a power of two, for
   correctness of the `counter % capacity` slot mapping across the 2^32

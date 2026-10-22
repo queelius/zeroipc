@@ -124,10 +124,18 @@ func TestStackOpenRejectsLayoutLargerThanEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := mem.Data()[off:]
-	binary.LittleEndian.PutUint32(d[4:], 1024) // capacity
-	binary.LittleEndian.PutUint32(d[8:], 4)    // elem_size
+	binary.LittleEndian.PutUint32(d[16:], 1024) // capacity (32-byte v3 header)
+	binary.LittleEndian.PutUint32(d[20:], 4)    // elem_size
 
 	if _, err := OpenStack[int32](mem, "raw"); err == nil {
 		t.Fatal("OpenStack accepted capacity 1024 in a 64-byte entry")
+	}
+	binary.LittleEndian.PutUint32(d[16:], 0)
+	if _, err := OpenStack[int32](mem, "raw"); err == nil {
+		t.Fatal("OpenStack accepted capacity 0")
+	}
+	binary.LittleEndian.PutUint32(d[16:], 4) // 32 + 16 + 16 = 64: fits exactly
+	if _, err := OpenStack[int32](mem, "raw"); err != nil {
+		t.Fatalf("OpenStack rejected a layout that fits: %v", err)
 	}
 }

@@ -67,14 +67,17 @@ def test_queue_open_rejects_layout_larger_than_entry():
 def test_stack_open_rejects_layout_larger_than_entry():
     mem = Memory(NAME, size=64 * 1024)
     off = mem.allocate("raw", 64)
-    # top=-1, capacity=1024, elem_size=4, reserved
-    struct.pack_into("<iIII", mem.data, off, -1, 1024, 4, 0)
+    # v3 header: head, free, capacity=1024, elem_size=4, count, reserved
+    struct.pack_into("<QQIIiI", mem.data, off, 0, 0, 1024, 4, 0, 0)
+    with pytest.raises(ValueError):
+        Stack(mem, "raw", dtype=np.int32)
+    struct.pack_into("<I", mem.data, off + 16, 0)  # capacity 0
     with pytest.raises(ValueError):
         Stack(mem, "raw", dtype=np.int32)
 
 
 def test_stack_open_uses_stored_capacity():
-    # The stored capacity fixes where the state array lives; a different
+    # The stored capacity fixes where the link array lives; a different
     # caller value must not silently relocate it.
     mem = Memory(NAME, size=64 * 1024)
     s1 = Stack(mem, "s", capacity=10, dtype=np.int32)

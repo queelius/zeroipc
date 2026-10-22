@@ -12,6 +12,12 @@ import (
 // Layout: head(4) + tail(4) + capacity(4) + elem_size(4) = 16 bytes
 const QueueHeaderSize = 16
 
+// queueLayoutSize is the total size of a Queue:
+// [Header(16)][data: elem*capacity][pad to 8][uint32 seq*capacity].
+func queueLayoutSize(capacity, elemSize int) int {
+	return QueueHeaderSize + align8(capacity*elemSize) + capacity*4
+}
+
 // nextPowerOfTwo rounds n up to the next power of two. Queue capacities must
 // be powers of two so the Vyukov slot mapping (counter % capacity) stays
 // correct across the 2^32 counter wraparound.
@@ -26,7 +32,7 @@ func nextPowerOfTwo(n int) int {
 // Queue is a lock-free MPMC (multi-producer multi-consumer) circular buffer
 // using the Vyukov bounded queue algorithm with per-slot sequence numbers.
 //
-// Binary layout (matching C++, format v2):
+// Binary layout (matching C++, format v3):
 //   - head: uint32 (atomic, offset 0)
 //   - tail: uint32 (atomic, offset 4)
 //   - capacity: uint32 (offset 8) - always a power of two
@@ -64,7 +70,7 @@ func NewQueue[T Numeric](memory *Memory, name string, capacity int) (*Queue[T], 
 	}
 
 	// Layout: [Header(16)][data: T*capacity][pad][sequence: uint32*capacity]
-	totalSize := slotLayoutSize(capacity, elemSize)
+	totalSize := queueLayoutSize(capacity, elemSize)
 	offset, err := memory.Allocate(name, totalSize)
 	if err != nil {
 		return nil, fmt.Errorf("failed to allocate: %w", err)
@@ -132,7 +138,7 @@ func OpenQueue[T Numeric](memory *Memory, name string) (*Queue[T], error) {
 
 	// Every later access trusts capacity; it must describe a layout that fits
 	// inside the space the table actually reserved.
-	if slotLayoutSize(int(capacity), elemSize) > int(entry.Size) {
+	if queueLayoutSize(int(capacity), elemSize) > int(entry.Size) {
 		return nil, fmt.Errorf("queue layout (capacity %d) exceeds its table entry (%d bytes)", capacity, entry.Size)
 	}
 

@@ -68,7 +68,7 @@ make test       # Run tests
 make clean      # Clean artifacts
 ```
 
-The shared library `libzeroipc_ffi.so` is a thin, stateless C11 atomics layer for Python's `_cffi.py` module. It compiles from a single file (`c/src/ffi.c`) with no dependencies beyond `stdatomic.h`, `string.h`, and `sched.h` (`sched_yield` in the bounded spin loops). Self-contained by design so Python can use real cross-process atomics without the C library having any other linkage.
+The shared library `libzeroipc_ffi.so` is a thin, stateless C11 atomics layer for Python's `_cffi.py` module. It compiles from `c/src/ffi.c` plus the header-only `c/src/stack_algo.h` (the one copy of the Stack algorithm, also used by `c/src/stack.c`), with no dependencies beyond `stdatomic.h` and `string.h`. Self-contained by design so Python can use real cross-process atomics without the C library having any other linkage.
 
 ### Python
 ```bash
@@ -133,15 +133,17 @@ Per-slot sequence numbers, monotonically increasing head/tail (NOT modular indic
 - Slot diff `(int32_t)(seq - tail)` uses signed arithmetic to handle uint32 wraparound
 - Capacity MUST be a power of two (2026-07-10 spec amendment): the slot mapping `counter % capacity` is only continuous across the 2^32 counter wraparound when capacity divides 2^32. Creators round requested capacities up (`Queue(mem, name, 100)` gives `capacity() == 128`); open paths reject non-power-of-two capacities. Wraparound regression tests seed head/tail near UINT32_MAX and stream across the boundary (`WraparoundAt2To32` in each language's queue tests)
 
-### 4-state CAS stack (Stack)
+### Treiber stack (Stack, format v3)
 
-Per-slot state machine: `EMPTY(0) -> WRITING(1) -> READY(2) -> READING(3) -> EMPTY(0)`. Reference: `cpp/include/zeroipc/stack.h`. Key invariants:
+Two Treiber lists over one node array: `head` (items, top first) and `free` (unused nodes), each a 64-bit word packing `(tag << 32) | node_index`, with nodes linked by index through a `next[capacity]` u32 array (`NIL = 0xFFFFFFFF`). Reference: `cpp/include/zeroipc/stack.h`; the C library and the FFI share `c/src/stack_algo.h`. Key invariants:
 
-- Top reservation (CAS on the top index) is decoupled from slot ownership (CAS on per-slot state)
-- This decoupling eliminates the ABA vulnerability the older single-CAS design had
-- ALL slot-state spin loops are bounded (MAX_SPINS = 10000, yielding each iteration): `push`, `pop`, and `top` bail out instead of hanging when a crashed peer leaves a slot stuck. On bail-out, push/pop best-effort-undo their top reservation (single CAS on the top index) so no item is silently dropped, then return failure. All three operations are therefore best-effort: they can fail spuriously if a peer died mid-operation. Deterministic tests simulate the ghost by poking the state array: `cpp/tests/test_crash_safety.cpp`, `test_crashed_peer` in `c/tests/test_queue_stack.c`, `go/zeroipc/crash_test.go`, `python/tests/test_crash_safety.py`
+- push = take a node from `free`, write the payload, give it to `head`; pop = take from `head`, copy, give to `free`. Each step is one CAS on one word, and every successful CAS increments that word's tag (ABA protection)
+- No operation ever waits for another, so there are no spin bounds or timeouts: a peer that dies between take and give strands exactly one node (and, mid-pop, its item), and everyone else carries on. Deterministic ghost-node tests unlink a node directly in shared memory: `cpp/tests/test_crash_safety.cpp`, `test_crashed_peer` in `c/tests/test_queue_stack.c`, `go/zeroipc/crash_test.go`, `python/tests/test_crash_safety.py`
+- `top()` is a seqlock-style read: copy the head node's payload, then confirm `head` (tag included) is unchanged
+- `count` is incremented before linking and decremented after unlinking, so `size()` never undercounts; empty/full come from the list words
+- `StackTest.MPMCConservesEveryItem` oversubscribes the CPUs with busy threads so workers get descheduled mid-operation; the v2 slot-state stack lost items there in 4 of 5 runs
 
-When changing either algorithm, the change must be applied consistently across all four languages AND `c/src/ffi.c` (which has its own copies for the FFI Python uses).
+When changing either algorithm, the change must be applied consistently across all four languages AND the FFI Python uses (`c/src/ffi.c` keeps its own Queue copy; the Stack is shared through `c/src/stack_algo.h`).
 
 ### Table / Memory Configuration
 
@@ -162,7 +164,7 @@ The Table layout is fixed: 32-byte header (`magic`, `version`, `entry_count`, `m
 - `table`: Metadata registry for dynamic structure discovery
 - `array<T>`: Fixed-size contiguous array with atomic operations
 - `queue<T>`: Lock-free MPMC circular buffer using CAS
-- `stack<T>`: Lock-free stack with CAS push/pop
+- `stack<T>`: Lock-free bounded Treiber stack (tagged free/item lists)
 - `ring<T>`: High-performance ring buffer for streaming
 - `map<K,V>`: Lock-free hash map with linear probing
 - `set<T>`: Lock-free hash set for unique elements
@@ -282,6 +284,11 @@ These are hand-rolled `iostream` benchmarks, not Google Benchmark. They have no 
    ```
 
 ## Recent Changes
+
+### Unreleased (format v3)
+- **Stack rewritten as a Treiber stack** in all four languages and the FFI (32-byte header, link array instead of slot states); table version 3, v2 segments rejected. The v2 stack could orphan items when a peer was descheduled between reserving `top` and claiming its slot.
+- **Open paths validate layouts** in all languages: the table's stored `max_entries`/`memory_size` are authoritative and checked against the mapping; Queue/Stack capacities are checked against their table entry. Queue's signed slot diff fixed (UB at the 2^31 counter boundary).
+- **Once** retries after a throwing initializer (the flag returns to pending); **Signal** holds its mutex via RAII; **Future** publishes the error message before the ERROR state.
 
 ### v2.4.0 (July 2026)
 - **Format v2**: 8-byte section alignment (Stack/Set headers 12 to 16 bytes with reserved field; queue seq / stack state arrays at `align8(header + elem_size * capacity)`); table version 2, v1 segments rejected. Queue capacity MUST be a power of two (rounded up at create, rejected on open) so the Vyukov slot mapping survives the 2^32 counter wraparound.

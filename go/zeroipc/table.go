@@ -12,8 +12,8 @@ const (
 	TableMagic uint32 = 0x5A49504D
 
 	// TableVersion is the current format version
-	// v2: 8-byte section alignment (see SPECIFICATION.md)
-	TableVersion uint32 = 2
+	// v3: Treiber Stack layout (see SPECIFICATION.md)
+	TableVersion uint32 = 3
 
 	// HeaderSize is the size of the table header in bytes
 	HeaderSize = 32
@@ -25,12 +25,17 @@ const (
 	NameSize = 32
 )
 
+// align8 rounds n up to the next multiple of 8. Every structure places its
+// sections (header, data, atomic side-array) on 8-byte boundaries so element
+// and atomic accesses are naturally aligned regardless of element size.
+func align8(n int) int { return (n + 7) &^ 7 }
+
 // Header is the table header stored at the beginning of shared memory.
 // Binary layout (32 bytes):
 //   - magic: uint32 (offset 0)
 //   - version: uint32 (offset 4)
 //   - entry_count: uint32 (offset 8)
-//   - reserved: uint32 (offset 12)
+//   - max_entries: uint32 (offset 12)
 //   - memory_size: uint64 (offset 16)
 //   - next_offset: uint64 (offset 24)
 type Header struct {

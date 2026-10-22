@@ -8,7 +8,7 @@
 namespace zeroipc {
 
 constexpr uint32_t TABLE_MAGIC = 0x5A49504D; // 'ZIPM'
-constexpr uint32_t TABLE_VERSION = 2;  // v2: 8-byte section alignment (see SPECIFICATION.md)
+constexpr uint32_t TABLE_VERSION = 3;  // v3: Treiber Stack layout (see SPECIFICATION.md)
 
 /**
  * Round n up to the next multiple of a (a must be a power of two).

@@ -53,17 +53,10 @@ struct ArrayHeader {
     uint64_t capacity;
 };
 
-struct QueueHeader {
-    uint64_t head;
-    uint64_t tail;
-    uint64_t capacity;
-};
-
-struct StackHeader {
-    int32_t top;
-    uint32_t capacity;
-    uint32_t elem_size;
-};
+// Header layouts come from the library itself (they do not depend on the
+// element type), so the inspector cannot drift from the binary format.
+using QueueHeader = zeroipc::Queue<std::byte>::Header;
+using StackHeader = zeroipc::Stack<std::byte>::Header;
 
 struct SemaphoreHeader {
     std::atomic<int32_t> count;
@@ -251,18 +244,15 @@ public:
             std::cout << "Tail: " << hdr->tail << "\n";
             std::cout << "Capacity: " << hdr->capacity << " elements\n";
 
-            uint64_t count = (hdr->tail >= hdr->head)
-                ? (hdr->tail - hdr->head)
-                : (hdr->capacity - hdr->head + hdr->tail);
+            uint32_t count = hdr->tail.load() - hdr->head.load();  // counters wrap
             std::cout << "Current Items: " << count << "\n";
             std::cout << "Fill: " << std::fixed << std::setprecision(1)
                       << (100.0 * count / hdr->capacity) << "%\n";
         }
         else if (type == "Stack") {
             const StackHeader* hdr = reinterpret_cast<const StackHeader*>(data);
-            std::cout << "Top: " << hdr->top << "\n";
             std::cout << "Capacity: " << hdr->capacity << " elements\n";
-            std::cout << "Current Items: " << (hdr->top + 1) << "\n";
+            std::cout << "Current Items: " << hdr->count.load() << "\n";
             std::cout << "Element Size: " << hdr->elem_size << " bytes\n";
         }
     }
@@ -372,7 +362,7 @@ private:
             const QueueHeader* hdr = reinterpret_cast<const QueueHeader*>(data);
 
             if (hdr->capacity > 0 && hdr->capacity < 1000000000 &&
-                hdr->head < hdr->capacity && hdr->tail < hdr->capacity) {
+                std::has_single_bit(hdr->capacity)) {
                 return "Queue";
             }
         }

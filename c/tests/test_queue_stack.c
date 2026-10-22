@@ -404,8 +404,9 @@ void test_stack_mpmc() {
     printf("  ✓ Stack MPMC operations passed\n");
 }
 
-/* Format v2 layout regression: the queue's sequence array and the stack's
- * slot-state array must start at header(16) + align8(elem_size * capacity).
+/* Section layout regression: the queue's sequence array must start at
+ * header(16) + align8(elem_size * capacity), the stack's link array at
+ * header(32) + align8(elem_size * capacity).
  * Recompute that offset from the spec formula and verify, via raw memory
  * reads at the computed address, that the implementation placed the side
  * arrays there. */
@@ -448,34 +449,48 @@ static void check_stack_layout(zeroipc_memory_t* mem, const char* name,
     size_t offset = 0, size = 0;
     assert(zeroipc_table_find(mem, name, &offset, &size) == ZEROIPC_OK);
 
-    size_t side_off = 16 + TEST_ALIGN8(elem_size * cap);
+    /* v3: 32-byte header, data, then the u32 next links on an 8 boundary. */
+    size_t side_off = 32 + TEST_ALIGN8(elem_size * cap);
     assert(size == side_off + cap * 4);
 
-    /* Push two, then read the slot states (READY=2, EMPTY=0) at the
-     * spec-computed offset. */
+    char* base = (char*)zeroipc_memory_base(mem) + offset;
+    uint32_t link;
+    uint64_t word;
+
+    /* Fresh: every node on the free list in index order, head empty. */
+    for (size_t i = 0; i < cap; ++i) {
+        memcpy(&link, base + side_off + i * 4, 4);
+        assert(link == (i + 1 < cap ? (uint32_t)(i + 1) : 0xFFFFFFFFu));
+    }
+
+    /* Push two: nodes 0 then 1 come off the free list; head is 1 -> 0. */
     char buf[8] = {1};
     assert(zeroipc_stack_push(s, buf) == ZEROIPC_OK);
     buf[0] = 2;
     assert(zeroipc_stack_push(s, buf) == ZEROIPC_OK);
+    memcpy(&word, base + 0, 8);
+    assert((uint32_t)word == 1);                  /* head index */
+    memcpy(&word, base + 8, 8);
+    assert((uint32_t)word == 2);                  /* free index */
+    memcpy(&link, base + side_off + 1 * 4, 4);
+    assert(link == 0);
+    memcpy(&link, base + side_off + 0 * 4, 4);
+    assert(link == 0xFFFFFFFFu);
+    assert(base[32 + 0 * elem_size] == 1);        /* node payloads */
+    assert(base[32 + 1 * elem_size] == 2);
 
-    char* base = (char*)zeroipc_memory_base(mem);
-    uint32_t state;
-    memcpy(&state, base + offset + side_off + 0 * 4, 4);
-    assert(state == 2);  /* SLOT_READY */
-    memcpy(&state, base + offset + side_off + 1 * 4, 4);
-    assert(state == 2);  /* SLOT_READY */
-    memcpy(&state, base + offset + side_off + 2 * 4, 4);
-    assert(state == 0);  /* SLOT_EMPTY */
-
-    assert(zeroipc_stack_pop(s, buf) == ZEROIPC_OK);
-    memcpy(&state, base + offset + side_off + 1 * 4, 4);
-    assert(state == 0);  /* popped slot recycled to SLOT_EMPTY */
+    /* Pop returns node 1 to the front of the free list: free is 1 -> 2. */
+    assert(zeroipc_stack_pop(s, buf) == ZEROIPC_OK && buf[0] == 2);
+    memcpy(&word, base + 8, 8);
+    assert((uint32_t)word == 1);
+    memcpy(&link, base + side_off + 1 * 4, 4);
+    assert(link == 2);
 
     zeroipc_stack_close(s);
 }
 
 void test_section_alignment() {
-    printf("Testing format v2 section alignment layout...\n");
+    printf("Testing section alignment layout...\n");
 
     zeroipc_memory_t* mem = zeroipc_memory_create("/test_qs_layout", 1024*1024, 64);
     assert(mem != NULL);
@@ -579,52 +594,62 @@ void test_queue_wraparound() {
     printf("  ✓ Queue wraparound passed\n");
 }
 
-/* Crash-safety: a peer that dies mid-operation leaves its slot state
- * permanently claimed. Simulate the ghost by poking the state array, then
- * assert push/pop fail bounded (ZEROIPC_ERROR_TIMEOUT, no hang), undo their
- * top reservation, and the stack recovers once the slot is repaired. */
+/* Crash-safety: push and pop each move one node between the two lists with
+ * one CAS to take it and one to give it back. A peer that dies in between
+ * holds a node that is on neither list. Simulate that ghost by unlinking a
+ * node directly in shared memory, exactly as take() does, then check that
+ * every other operation completes and the only loss is the ghost's node
+ * (and, mid-pop, its item). */
+static uint32_t ghost_take(char* stack_base, size_t list_off, size_t links_off) {
+    _Atomic uint64_t* list = (_Atomic uint64_t*)(stack_base + list_off);
+    _Atomic uint32_t* next = (_Atomic uint32_t*)(stack_base + links_off);
+    uint64_t old = atomic_load(list);
+    uint32_t node = (uint32_t)old;
+    if (node == 0xFFFFFFFFu) return node;
+    uint64_t tag = (old >> 32) + 1;
+    atomic_store(list, (tag << 32) | atomic_load(&next[node]));
+    return node;
+}
+
 void test_crashed_peer() {
-    printf("Testing crash-safety (bounded spin, stuck slot)...\n");
+    printf("Testing crash-safety (ghost nodes)...\n");
 
     zeroipc_memory_t* mem = zeroipc_memory_create("/test_qs_crash", 1024*1024, 64);
     assert(mem != NULL);
 
-    zeroipc_stack_t* s = zeroipc_stack_create(mem, "s", sizeof(int), 8);
+    zeroipc_stack_t* s = zeroipc_stack_create(mem, "s", sizeof(int), 4);
     assert(s != NULL);
-
-    int v = 1;
-    assert(zeroipc_stack_push(s, &v) == ZEROIPC_OK);
-    v = 2;
-    assert(zeroipc_stack_push(s, &v) == ZEROIPC_OK);
-
-    /* State array offset per the spec formula (elem_size 4, cap 8). */
     size_t offset = 0, size = 0;
     assert(zeroipc_table_find(mem, "s", &offset, &size) == ZEROIPC_OK);
-    size_t side_off = 16 + TEST_ALIGN8(4 * 8);
-    _Atomic uint32_t* state =
-        (_Atomic uint32_t*)((char*)zeroipc_memory_base(mem) + offset + side_off);
+    char* sb = (char*)zeroipc_memory_base(mem) + offset;
+    size_t links = 32 + TEST_ALIGN8(sizeof(int) * 4);
+    const size_t HEAD = 0, FREE = 8;
 
-    /* Ghost pusher died mid-write: slot 1 stuck in WRITING(1). */
-    atomic_store(&state[1], 1u);
-    assert(zeroipc_stack_pop(s, &v) == ZEROIPC_ERROR_TIMEOUT);
-    assert(zeroipc_stack_size(s) == 2);  /* undo restored top; nothing lost */
+    int v;
+    for (v = 1; v <= 3; ++v) assert(zeroipc_stack_push(s, &v) == ZEROIPC_OK);
 
-    /* Repair; pop drains both values. */
-    atomic_store(&state[1], 2u);  /* READY */
+    /* Ghost popper: unlinked the top item (3), died before returning it. */
+    assert(ghost_take(sb, HEAD, links) != 0xFFFFFFFFu);
+    assert(zeroipc_stack_top(s, &v) == ZEROIPC_OK && v == 2);
     assert(zeroipc_stack_pop(s, &v) == ZEROIPC_OK && v == 2);
-    assert(zeroipc_stack_pop(s, &v) == ZEROIPC_OK && v == 1);
 
-    /* Ghost popper holding slot above top: push fails bounded, top restored. */
-    v = 1;
-    assert(zeroipc_stack_push(s, &v) == ZEROIPC_OK);
-    atomic_store(&state[1], 3u);  /* READING */
-    v = 2;
-    assert(zeroipc_stack_push(s, &v) == ZEROIPC_ERROR_TIMEOUT);
-    assert(zeroipc_stack_size(s) == 1);
+    /* Ghost pusher: took a free node, died before linking it. */
+    assert(ghost_take(sb, FREE, links) != 0xFFFFFFFFu);
 
-    atomic_store(&state[1], 0u);  /* EMPTY */
+    /* Two of four nodes are stranded; the other two still cycle freely. */
+    v = 5;
     assert(zeroipc_stack_push(s, &v) == ZEROIPC_OK);
-    assert(zeroipc_stack_size(s) == 2);
+    assert(zeroipc_stack_full(s));
+    assert(zeroipc_stack_push(s, &v) == ZEROIPC_ERROR_SIZE);
+    for (int round = 0; round < 1000; ++round) {
+        assert(zeroipc_stack_pop(s, &v) == ZEROIPC_OK && v == 5);
+        assert(zeroipc_stack_pop(s, &v) == ZEROIPC_OK && v == 1);
+        assert(zeroipc_stack_pop(s, &v) == ZEROIPC_ERROR_NOT_FOUND);
+        v = 1;
+        assert(zeroipc_stack_push(s, &v) == ZEROIPC_OK);
+        v = 5;
+        assert(zeroipc_stack_push(s, &v) == ZEROIPC_OK);
+    }
 
     zeroipc_stack_close(s);
     zeroipc_memory_close(mem);
@@ -652,10 +677,18 @@ void test_open_validation() {
     assert(zeroipc_queue_open(mem, "rawq") == NULL);
 
     assert(zeroipc_table_add(mem, "raws", 64, &off) == ZEROIPC_OK);
-    uint32_t* sh = (uint32_t*)(base + off);
-    sh[1] = 1024;  /* capacity */
-    sh[2] = 4;     /* elem_size */
+    uint32_t* sh = (uint32_t*)(base + off);  /* 32-byte v3 header */
+    sh[4] = 1024;  /* capacity */
+    sh[5] = 4;     /* elem_size */
     assert(zeroipc_stack_open(mem, "raws") == NULL);
+    sh[4] = 0x80000000u;  /* beyond INT32_MAX: count could not hold it */
+    assert(zeroipc_stack_open(mem, "raws") == NULL);
+    sh[4] = 0;
+    assert(zeroipc_stack_open(mem, "raws") == NULL);
+    sh[4] = 4;     /* 32 + 16 + 16 = 64 bytes: fits exactly */
+    zeroipc_stack_t* fits = zeroipc_stack_open(mem, "raws");
+    assert(fits != NULL);
+    zeroipc_stack_close(fits);
 
     /* Table header claiming more memory than is mapped. */
     *(uint64_t*)(base + 16) = (uint64_t)1 << 40;  /* memory_size */

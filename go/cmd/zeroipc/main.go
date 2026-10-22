@@ -292,8 +292,6 @@ func guessType(size int) string {
 		return "once"
 	case 8:
 		return "array/signal header"
-	case 12:
-		return "stack header"
 	case 16:
 		return "semaphore/barrier/latch/queue header"
 	default:
@@ -546,31 +544,17 @@ func cmdStack(args []string) error {
 	}
 	defer mem.Close()
 
-	entry := mem.Find(stackName)
-	if entry == nil {
-		return fmt.Errorf("stack '%s' not found", stackName)
-	}
-
-	// Read stack header
-	offset := int(entry.Offset)
-	data := mem.Data()
-	top := int32(binary.LittleEndian.Uint32(data[offset:]))
-	capacity := binary.LittleEndian.Uint32(data[offset+4:])
-	elemSize := binary.LittleEndian.Uint32(data[offset+8:])
-
-	var size int32
-	if top >= 0 {
-		size = top + 1
+	st, err := zeroipc.InspectStack(mem, stackName)
+	if err != nil {
+		return err
 	}
 
 	fmt.Printf("Stack: %s\n", stackName)
-	fmt.Printf("  Offset:    %d\n", entry.Offset)
-	fmt.Printf("  Top:       %d\n", top)
-	fmt.Printf("  Capacity:  %d\n", capacity)
-	fmt.Printf("  Elem Size: %d bytes\n", elemSize)
-	fmt.Printf("  Size:      %d elements\n", size)
-	fmt.Printf("  Empty:     %v\n", top < 0)
-	fmt.Printf("  Full:      %v\n", top >= int32(capacity)-1)
+	fmt.Printf("  Capacity:  %d\n", st.Capacity)
+	fmt.Printf("  Elem Size: %d bytes\n", st.ElemSize)
+	fmt.Printf("  Size:      %d elements\n", st.Size)
+	fmt.Printf("  Empty:     %v\n", st.Empty)
+	fmt.Printf("  Full:      %v\n", st.Full)
 
 	return nil
 }

@@ -31,7 +31,7 @@ uint32_t zeroipc_raw_queue_size(void* base, size_t offset);
 int zeroipc_raw_queue_empty(void* base, size_t offset);
 int zeroipc_raw_queue_full(void* base, size_t offset);
 
-/* Stack (4-state CAS) */
+/* Stack (Treiber, format v3) */
 int zeroipc_raw_stack_push(void* base, size_t offset,
                            const void* value, uint32_t elem_size);
 int zeroipc_raw_stack_pop(void* base, size_t offset,

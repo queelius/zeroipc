@@ -87,39 +87,35 @@ public:
      *
      * @param func Callable to execute once
      *
-     * Note: If func throws an exception, the once flag is still marked
-     * as done (matching std::call_once behavior).
+     * If func throws, the exception propagates and the flag returns to
+     * pending, so a later call retries (matching std::call_once).
      */
     template<typename F>
     void call(F&& func) {
-        // Fast path: already done
-        if (flag_->state.load(std::memory_order_acquire) == STATE_DONE) {
-            return;
-        }
-
-        // Try to transition from PENDING to EXECUTING
-        uint32_t expected = STATE_PENDING;
-        if (flag_->state.compare_exchange_strong(
-                expected, STATE_EXECUTING,
-                std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
-
-            // We won the race - execute the function
-            try {
-                func();
-            } catch (...) {
-                // Even if func throws, mark as done (std::call_once semantics)
+        for (;;) {
+            uint32_t state = flag_->state.load(std::memory_order_acquire);
+            if (state == STATE_DONE) {
+                return;
+            }
+            if (state == STATE_PENDING &&
+                flag_->state.compare_exchange_strong(
+                    state, STATE_EXECUTING,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                try {
+                    func();
+                } catch (...) {
+                    // Not completed: hand the flag back so the next caller
+                    // retries (std::call_once semantics).
+                    flag_->state.store(STATE_PENDING, std::memory_order_release);
+                    throw;
+                }
                 flag_->state.store(STATE_DONE, std::memory_order_release);
-                throw;
+                return;
             }
-
-            // Transition from EXECUTING to DONE
-            flag_->state.store(STATE_DONE, std::memory_order_release);
-        } else {
-            // We lost the race - spin-wait until the executor finishes
-            while (flag_->state.load(std::memory_order_acquire) == STATE_EXECUTING) {
-                std::this_thread::yield();
-            }
+            // Another caller is executing. Wait for it to finish, then
+            // re-examine: DONE returns, PENDING (it threw) competes again.
+            std::this_thread::yield();
         }
     }
 

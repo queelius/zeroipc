@@ -145,6 +145,16 @@ Two Treiber lists over one node array: `head` (items, top first) and `free` (unu
 
 When changing either algorithm, the change must be applied consistently across all four languages AND the FFI Python uses (`c/src/ffi.c` keeps its own Queue copy; the Stack is shared through `c/src/stack_algo.h`).
 
+### Slot-bound open addressing (Map, Set)
+
+C++ (`cpp/include/zeroipc/detail/open_address_table.h`, shared by `map.h` and `set.h`) and Python (`python/zeroipc/_open_address.py`, shared by `map.py` and `set.py`) only; C and Go have no Map/Set. A slot, once claimed, is bound to its key forever:
+
+- States `EMPTY -> INSERTING -> OCCUPIED <-> DELETED`; updates and re-inserts go `OCCUPIED/DELETED -> INSERTING -> OCCUPIED`. Only the first claim writes the key; DELETED keeps it. Only `clear()` (quiescent) returns slots to EMPTY
+- Insert claims only the first EMPTY slot of the chain, after waiting out every INSERTING slot before it (bounded; on exhaustion insert fails rather than risk a duplicate). Invariant: each key occupies at most one slot, so key-matched CASes are ABA-free
+- Trade-off: ever-new keys consume slots until `clear()`; erase + re-insert of the same key does not
+- Layout is the natural C struct `{u32 state; K key; V value;}`; Set has no value bytes and header word 3 `reserved = 0`. Integral keys use `hash = key * 2654435761 mod 2^64`, home `hash % capacity`; only integral keys are cross-language
+- Deterministic interleaving tests park a thread at a hook point: C++ via the `Hooks` template policy (`cpp/tests/slot_hooks.h`, no-op by default), Python by wrapping `_open_address._cas_u32`. Python's shared-memory atomics all go through the `_load_u32/_store_u32/_cas_u32/_add_u32` helpers in `_open_address.py` (thread-safe, not cross-process yet)
+
 ### Table / Memory Configuration
 
 The C++ `Memory` class takes `max_entries` as a runtime parameter (default 64). Construct larger tables explicitly when tests need many structures:
@@ -225,7 +235,7 @@ temps, _ := zeroipc.OpenArray[float32](mem, "temperatures")
 - **STRESS** (>30s): exhaustive, 32+ threads — manual only
 
 ### Test Frameworks
-- GoogleTest for C++ (`cpp/tests/test_*.cpp`), 26 test files
+- GoogleTest for C++ (`cpp/tests/test_*.cpp`), 29 test files
 - pytest for Python (`python/tests/test_*.py`), including `test_cffi.py` for the C FFI backend with multi-process MPMC tests
 - `go test` for Go (`go/zeroipc/`)
 - C unit tests (`c/tests/test_*.c`) via `make test`
@@ -295,7 +305,7 @@ These are hand-rolled `iostream` benchmarks, not Google Benchmark. They have no 
 - **Crash-safety**: all Stack slot-state spin loops bounded (MAX_SPINS=10000, yielding); bail-out undoes the top reservation and returns failure. Stack::top() TOCTOU race fixed via claim-restore peek. push/pop/top are best-effort under crashed peers.
 - **Audit fixes**: RWLock reader/writer mutual-exclusion race (writer now sets writer_active under reader_mutex_); Map/Set two-phase insert (no duplicate keys via DELETED-slot reuse or concurrent same-key insert); Python Ring copy-then-publish order and byte-capacity header (C++ canonical); Python Pool node layout matches C++ struct Node; Python Monitor notify_one conditional release.
 - **Go**: builds on every GOOS (Linux backend + windows/unsupported stubs, issue #1 help-wanted); module path fixed to github.com/queelius/zeroipc. GitHub Actions CI: ubuntu/windows/macos build matrix + Linux vet/test -race.
-- **Known limitations** (documented in v2.4.0 release notes): Once/Lazy hang if the initializing peer crashes; RWLock has no timeout variants in C++; unbuffered Channel rendezvous is 1 sender + 1 receiver only; Map/Set find can tear multi-word values against a concurrent update; pure-Python Map/Set/Pool/Ring atomics are not cross-process (FFI covers Queue/Stack only).
+- **Known limitations** (documented in v2.4.0 release notes): Once/Lazy hang if the initializing peer crashes; RWLock has no timeout variants in C++; unbuffered Channel rendezvous is 1 sender + 1 receiver only; Map/Set find can tear multi-word values against a concurrent update (never another key's value); Map/Set slots stay bound to erased keys, so churn of ever-new keys fills the table until a quiescent `clear()`; Map/Set inserts fail (rather than risk a duplicate) while a crashed peer's INSERTING slot sits in the probe chain; only integral Map/Set keys are cross-language; pure-Python Map/Set/Pool/Ring atomics are not cross-process (FFI covers Queue/Stack only).
 
 ### v2.3.0 (April 2026)
 - **C FFI backend for Python**: `c/src/ffi.c` plus `python/zeroipc/_cffi.py`. Python Queue and Stack delegate atomic operations to C11 via ctypes when `libzeroipc_ffi.so` is loaded. True cross-process MPMC. Pure-Python fallback (SPSC) when the .so is absent.

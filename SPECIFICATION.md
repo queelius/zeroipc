@@ -148,6 +148,93 @@ between its take and its give holds one node that is on neither list: the
 stack loses that node's capacity (and, mid-pop, its item) and remains
 consistent for every other peer.
 
+### Map Structure (Lock-free open addressing)
+```c
+struct MapHeader {
+    atomic_uint32_t size;       // 0x00: Number of OCCUPIED entries
+    uint32_t capacity;          // 0x04: Number of slots (> 0)
+    uint32_t key_size;          // 0x08: sizeof(K)
+    uint32_t value_size;        // 0x0C: sizeof(V)
+};
+struct MapEntry {               // plain C struct, natural alignment
+    atomic_uint32_t state;      // EMPTY(0) OCCUPIED(1) DELETED(2) INSERTING(3)
+    K key;
+    V value;
+};
+// Followed by: capacity * sizeof(MapEntry) bytes of entries
+// Total size: 16 + capacity * stride
+```
+
+Entry offsets follow C struct rules (alignments of K and V at most 8):
+`key_off = align(4, alignof K)`, `val_off = align(key_off + sizeof K, alignof V)`,
+`stride = align(val_off + sizeof V, max(4, alignof K, alignof V))`. For example
+`<int32,int32>` is 12 bytes (key at 4, value at 8) and `<int64,int64>` is 24
+bytes (key at 8, value at 16).
+
+**Hash and probing.** For integral keys,
+`hash = (uint64)(key sign- or zero-extended to 64 bits) * 2654435761 mod 2^64`;
+the home slot is `hash mod capacity` and the probe sequence is
+`home, home+1, ... mod capacity` (linear probing, at most `capacity` slots).
+Only integral keys are cross-language: implementations may hash other key
+types differently (C++ uses `std::hash` over the key bytes, which is
+implementation-defined).
+
+**Slot lifecycle: a slot, once claimed, is bound to its key forever.**
+```
+EMPTY -> INSERTING -> OCCUPIED <-> DELETED
+OCCUPIED -> INSERTING -> OCCUPIED       (value update)
+DELETED  -> INSERTING -> OCCUPIED       (re-insert of the same key)
+```
+Only the first claim (`EMPTY -> INSERTING`) writes the key; a DELETED slot
+keeps its key bytes. A slot returns to EMPTY only through `clear()`, which
+requires quiescence (no concurrent operation in any process).
+
+- `insert(k, v)`: probe from home. EMPTY: `k` is absent; CAS that slot
+  `EMPTY -> INSERTING`, write key and value, increment size, store OCCUPIED
+  (release); on CAS failure re-examine the same slot. INSERTING: wait
+  (bounded, yielding) until it settles, since its key may be `k`; if the
+  bound is exhausted, fail. OCCUPIED/DELETED with key `k`: CAS that state
+  `-> INSERTING`, write the value (increment size if it was DELETED), store
+  OCCUPIED; on CAS failure re-examine. Other key: next slot. Insert fails when
+  the chain has no EMPTY slot and `k` has no slot.
+- `erase(k)`: find `k`'s slot (waiting out INSERTING); CAS `OCCUPIED -> DELETED`.
+- `find(k)`: DELETED with key `k`, or reaching EMPTY, means absent.
+
+Invariant: each key occupies at most one slot. A fresh slot is claimed only
+at the first EMPTY slot of the key's chain after every earlier slot was seen
+settled with another key; earlier slots never become EMPTY again nor change
+key, so the first-EMPTY index of a chain only moves forward. Since a slot's
+key never changes, CAS operations matched by key are ABA-free.
+
+**Trade-off.** Erase + re-insert of the same keys reuses their slots, but
+every distinct key ever inserted keeps a slot until `clear()`: a workload
+churning through ever-new keys eventually fills the table even when `size`
+is small. A `find` copying the value can tear against a concurrent update of
+the same key; it never returns another key's value.
+
+**Open validation.** Readers reject a mismatched `key_size`/`value_size`,
+`capacity == 0`, and a capacity whose layout exceeds the table entry's size.
+
+### Set Structure (Lock-free open addressing)
+```c
+struct SetHeader {
+    atomic_uint32_t size;       // 0x00: Number of OCCUPIED entries
+    uint32_t capacity;          // 0x04: Number of slots (> 0)
+    uint32_t elem_size;         // 0x08: sizeof(T)
+    uint32_t reserved;          // 0x0C: 0
+};
+struct SetEntry {
+    atomic_uint32_t state;      // same states as Map
+    T value;
+};
+// Total size: 16 + capacity * stride
+```
+A Set is a Map with no value bytes (`val_off` = end of key, `sizeof V = 0`,
+`stride = align(key_off + sizeof T, max(4, alignof T))`); the header's
+`value_size` word is `reserved = 0`, which also distinguishes a Set from a Map.
+Hash, probing, slot lifecycle, invariant and trade-off are identical; an
+insert of a present element returns false.
+
 ### Semaphore Structure (Lock-free)
 ```c
 struct SemaphoreHeader {
@@ -446,6 +533,14 @@ Offset   Size    Content
   The header grows from 16 to 32 bytes and the per-slot state array becomes
   a link array. Table format `version` is bumped from 2 to 3; v2 segments
   are rejected.
+  Map and Set (sections added) keep their byte layout but change slot
+  semantics: a slot, once claimed, is bound to its key forever, so a DELETED
+  slot keeps its key and is never reused by another key (v2 writers did
+  reuse it, which could duplicate keys or let an erase/update hit another
+  key's entry). Probing is defined as `(hash mod capacity) + i`, equal to
+  the v2 `(hash + i) mod capacity` except where `hash + i` overflowed 2^64.
+  The Python Map/Set, previously not layout- or hash-compatible with C++,
+  now follow this section.
 
 - v2.0 amendment (2026-07-10): queue capacity MUST be a power of two, for
   correctness of the `counter % capacity` slot mapping across the 2^32

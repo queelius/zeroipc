@@ -290,8 +290,14 @@ class TestMapCollisions:
             # Try to add beyond capacity (should fail)
             assert map_obj.put(capacity, capacity * 10) == False
 
-            # Remove one and add again
+            # An erased key keeps its slot: re-inserting it succeeds, but a
+            # never-seen key still finds no free slot (until clear()).
             map_obj.remove(0)
+            assert map_obj.put(capacity, capacity * 10) == False
+            assert map_obj.put(0, 7) == True
+            assert map_obj.get(0) == 7
+
+            map_obj.clear()
             assert map_obj.put(capacity, capacity * 10) == True
 
         finally:
@@ -510,9 +516,10 @@ def test_no_duplicate_after_deleted_slot_reuse():
 
         # Brute-force two keys sharing a home slot under the map's hash.
         k1 = 1
-        home = m._hash_key(k1) % m.capacity
+        t = m._table
+        home = t.hash_key(t.key_bytes(k1)) % m.capacity
         k2 = next(k for k in range(2, 10000)
-                  if m._hash_key(k) % m.capacity == home)
+                  if t.hash_key(t.key_bytes(k)) % m.capacity == home)
 
         assert m.insert(k1, 100)   # home slot
         assert m.insert(k2, 200)   # collides, displaced past k1

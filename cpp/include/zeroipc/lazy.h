@@ -4,6 +4,8 @@
 #include <atomic>
 #include <functional>
 #include <cstring>
+#include <optional>
+#include <thread>
 
 namespace zeroipc {
 

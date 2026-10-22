@@ -23,6 +23,8 @@ const char* zeroipc_error_string(zeroipc_error_t error) {
             return "Version mismatch";
         case ZEROIPC_ERROR_ALREADY_EXISTS:
             return "Entry already exists";
+        case ZEROIPC_ERROR_TIMEOUT:
+            return "Operation timed out (bounded spin exhausted)";
         default:
             return "Unknown error";
     }

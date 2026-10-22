@@ -121,19 +121,23 @@ public:
     
     // Set error state
     [[nodiscard]] bool set_error(const std::string& error) {
+        // Claim via COMPUTING (as set_value does) so ERROR is published only
+        // after the message is written; a waiter that observes ERROR with
+        // acquire ordering then reads a complete message.
         State expected = PENDING;
-        if (!header_->state.compare_exchange_strong(expected, ERROR,
-                                                    std::memory_order_acq_rel,
+        if (!header_->state.compare_exchange_strong(expected, COMPUTING,
+                                                    std::memory_order_acquire,
                                                     std::memory_order_relaxed)) {
             return false;
         }
-        
-        std::strncpy(header_->error_msg, error.c_str(), 
+
+        std::strncpy(header_->error_msg, error.c_str(),
                      sizeof(header_->error_msg) - 1);
         header_->completion_time.store(
             std::chrono::steady_clock::now().time_since_epoch().count(),
             std::memory_order_relaxed);
-        
+        header_->state.store(ERROR, std::memory_order_release);
+
         wake_waiters();
         return true;
     }

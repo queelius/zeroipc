@@ -6,6 +6,7 @@
 #include <functional>
 #include <vector>
 #include <optional>
+#include <thread>
 
 namespace zeroipc {
 

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <optional>
 #include <chrono>
+#include <thread>
 
 namespace zeroipc {
 

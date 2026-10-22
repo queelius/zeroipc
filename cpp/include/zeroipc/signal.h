@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <functional>
+#include <mutex>
 #include <vector>
 #include <chrono>
 #include <string_view>
@@ -135,10 +136,8 @@ public:
      * @return Copy of current value
      */
     [[nodiscard]] T get() const {
-        mutex_->lock();
-        T value = state_->value;
-        mutex_->unlock();
-        return value;
+        std::lock_guard lock(*mutex_);
+        return state_->value;
     }
 
     /**
@@ -150,10 +149,11 @@ public:
      * @param new_value New value to set
      */
     void set(const T& new_value) {
-        mutex_->lock();
-        state_->value = new_value;
-        state_->version.fetch_add(1, std::memory_order_release);
-        mutex_->unlock();
+        {
+            std::lock_guard lock(*mutex_);
+            state_->value = new_value;
+            state_->version.fetch_add(1, std::memory_order_release);
+        }
 
         // Trigger local callbacks
         for (auto& callback : callbacks_) {
@@ -175,11 +175,13 @@ public:
      */
     template<typename F>
     void update(F&& func) {
-        mutex_->lock();
-        state_->value = func(state_->value);
-        state_->version.fetch_add(1, std::memory_order_release);
-        T new_val = state_->value;
-        mutex_->unlock();
+        const T new_val = [&] {
+            // RAII: a throwing func must not leave the cross-process mutex held.
+            std::lock_guard lock(*mutex_);
+            state_->value = func(state_->value);
+            state_->version.fetch_add(1, std::memory_order_release);
+            return state_->value;
+        }();
 
         // Trigger local callbacks
         for (auto& callback : callbacks_) {

@@ -86,6 +86,15 @@ TEST_F(StackTest, OpenExisting) {
     EXPECT_DOUBLE_EQ(*stack2.pop(), 3.14);
 }
 
+TEST_F(StackTest, OpenRejectsLayoutLargerThanEntry) {
+    Memory mem(shm_name_, 1024*1024);
+    size_t off = mem.allocate("raw", 64);
+    auto* hdr = mem.ptr_at<Stack<int>::Header>(off);
+    hdr->capacity = 1024;  // 1024 * (4 + 4) bytes cannot fit in 64
+    hdr->elem_size = sizeof(int);
+    EXPECT_THROW(Stack<int>(mem, "raw"), std::runtime_error);
+}
+
 TEST_F(StackTest, StructType) {
     struct Point {
         float x, y, z;

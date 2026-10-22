@@ -64,7 +64,7 @@ func NewQueue[T Numeric](memory *Memory, name string, capacity int) (*Queue[T], 
 	}
 
 	// Layout: [Header(16)][data: T*capacity][pad][sequence: uint32*capacity]
-	totalSize := QueueHeaderSize + align8(capacity*elemSize) + capacity*4
+	totalSize := slotLayoutSize(capacity, elemSize)
 	offset, err := memory.Allocate(name, totalSize)
 	if err != nil {
 		return nil, fmt.Errorf("failed to allocate: %w", err)
@@ -124,8 +124,16 @@ func OpenQueue[T Numeric](memory *Memory, name string) (*Queue[T], error) {
 
 	// Wrap-safety requires a power-of-two capacity (see NewQueue). A
 	// non-power-of-two value means a pre-amendment writer; reject it.
-	if capacity&(capacity-1) != 0 {
-		return nil, fmt.Errorf("queue capacity %d is not a power of two (created by an old implementation?)", capacity)
+	// Zero (an uninitialised or corrupt header) would make every slot
+	// computation divide by zero.
+	if capacity == 0 || capacity&(capacity-1) != 0 {
+		return nil, fmt.Errorf("queue capacity %d is zero or not a power of two", capacity)
+	}
+
+	// Every later access trusts capacity; it must describe a layout that fits
+	// inside the space the table actually reserved.
+	if slotLayoutSize(int(capacity), elemSize) > int(entry.Size) {
+		return nil, fmt.Errorf("queue layout (capacity %d) exceeds its table entry (%d bytes)", capacity, entry.Size)
 	}
 
 	return &Queue[T]{

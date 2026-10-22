@@ -85,22 +85,22 @@ TEST_F(QueueTest, CapacityRoundsUpToPowerOfTwo) {
 // counter % capacity is continuous across the wrap. Seed the counters just
 // below UINT32_MAX (with matching per-slot sequence numbers, seq[pos % cap]
 // = pos) and stream elements across the boundary in FIFO order.
-TEST_F(QueueTest, WraparoundAt2To32) {
-    Memory mem(shm_name_, 1024*1024);
+// Seed head/tail at T0 (a few increments before a boundary of interest) and
+// drive them across it, probing empty and full at every counter position.
+static void stream_across_counter(const std::string& shm_name, uint32_t T0) {
+    Memory mem(shm_name, 1024*1024);
     constexpr uint32_t CAP = 8;
-    Queue<uint32_t> queue(mem, "wrap32_queue", CAP);
+    Queue<uint32_t> queue(mem, "wrap_queue", CAP);
     ASSERT_EQ(queue.capacity(), CAP);
 
     size_t offset = 0, size = 0;
-    ASSERT_TRUE(mem.find("wrap32_queue", offset, size));
+    ASSERT_TRUE(mem.find("wrap_queue", offset, size));
     char* base = static_cast<char*>(mem.base()) + offset;
     auto* head = reinterpret_cast<std::atomic<uint32_t>*>(base);
     auto* tail = reinterpret_cast<std::atomic<uint32_t>*>(base + 4);
     auto* seq = reinterpret_cast<std::atomic<uint32_t>*>(
         base + 16 + align_up(sizeof(uint32_t) * CAP, 8));
 
-    // Position both counters 4 increments before the wrap.
-    const uint32_t T0 = 0xFFFFFFFCu;
     head->store(T0);
     tail->store(T0);
     for (uint32_t k = 0; k < CAP; ++k) {
@@ -108,8 +108,35 @@ TEST_F(QueueTest, WraparoundAt2To32) {
         seq[pos % CAP].store(pos);
     }
 
-    // Stream 3 full generations through the queue, crossing the wrap.
     uint32_t next_in = 0, next_out = 0;
+
+    // Step head across T0 + 4 one position at a time, probing "empty" at
+    // each step (pop's diff compares an unpublished seq with head + 1).
+    for (uint32_t i = 0; i < CAP; ++i) {
+        EXPECT_FALSE(queue.pop().has_value()) << "empty probe " << i;
+        ASSERT_TRUE(queue.push(next_in++));
+        auto v = queue.pop();
+        ASSERT_TRUE(v.has_value());
+        EXPECT_EQ(*v, next_out++);
+    }
+
+    // Keep the queue full while stepping tail one position at a time,
+    // probing "full" at each step (push's diff compares a stale seq with tail).
+    for (uint32_t i = 0; i < CAP; ++i) {
+        ASSERT_TRUE(queue.push(next_in++));
+    }
+    for (uint32_t i = 0; i < CAP; ++i) {
+        EXPECT_FALSE(queue.push(0xDEADu)) << "full probe " << i;
+        auto v = queue.pop();
+        ASSERT_TRUE(v.has_value());
+        EXPECT_EQ(*v, next_out++);
+        ASSERT_TRUE(queue.push(next_in++));
+    }
+    while (auto v = queue.pop()) {
+        EXPECT_EQ(*v, next_out++);
+    }
+
+    // Stream 3 full generations through the queue.
     for (int round = 0; round < 3; ++round) {
         for (uint32_t i = 0; i < CAP; ++i) {
             ASSERT_TRUE(queue.push(next_in)) << "push " << next_in;
@@ -124,8 +151,20 @@ TEST_F(QueueTest, WraparoundAt2To32) {
         }
         EXPECT_TRUE(queue.empty());
     }
-    // The counters have wrapped past zero.
-    EXPECT_LT(tail->load(), T0);
+    EXPECT_EQ(next_out, next_in);
+    EXPECT_EQ(tail->load(), T0 + next_in);
+}
+
+// Unsigned counters wrap at 2^32; the slot mapping must stay continuous.
+TEST_F(QueueTest, WraparoundAt2To32) {
+    stream_across_counter(shm_name_, 0xFFFFFFFCu);
+}
+
+// At 2^31 the counters change sign when viewed as int32. The seq/counter
+// difference must be taken in unsigned arithmetic and then reinterpreted;
+// subtracting two int32 values overflows here (undefined behaviour).
+TEST_F(QueueTest, WraparoundAt2To31) {
+    stream_across_counter(shm_name_, 0x7FFFFFFCu);
 }
 
 TEST_F(QueueTest, CircularWrap) {
@@ -169,6 +208,26 @@ TEST_F(QueueTest, OpenExisting) {
     auto val = queue2.pop();
     ASSERT_TRUE(val.has_value());
     EXPECT_FLOAT_EQ(*val, 3.14f);
+}
+
+// Open paths read capacity from shared memory; a zeroed (not yet
+// initialised) or corrupt header must be rejected, not trusted.
+TEST_F(QueueTest, OpenRejectsZeroCapacity) {
+    Memory mem(shm_name_, 1024*1024);
+    size_t off = mem.allocate("raw", 64);
+    auto* hdr = mem.ptr_at<Queue<int>::Header>(off);
+    hdr->capacity = 0;  // 0 & (0 - 1) == 0: passes a naive power-of-two test
+    hdr->elem_size = sizeof(int);
+    EXPECT_THROW(Queue<int>(mem, "raw"), std::runtime_error);
+}
+
+TEST_F(QueueTest, OpenRejectsLayoutLargerThanEntry) {
+    Memory mem(shm_name_, 1024*1024);
+    size_t off = mem.allocate("raw", 64);
+    auto* hdr = mem.ptr_at<Queue<int>::Header>(off);
+    hdr->capacity = 1024;  // 1024 * (4 + 4) bytes cannot fit in 64
+    hdr->elem_size = sizeof(int);
+    EXPECT_THROW(Queue<int>(mem, "raw"), std::runtime_error);
 }
 
 TEST_F(QueueTest, ConcurrentProducerConsumer) {

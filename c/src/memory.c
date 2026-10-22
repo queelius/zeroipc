@@ -104,71 +104,62 @@ zeroipc_memory_t* zeroipc_memory_create(const char* name, size_t size, size_t ma
 
 /* Open existing shared memory */
 zeroipc_memory_t* zeroipc_memory_open(const char* name) {
-    if (!name) {
-        return NULL;
-    }
+    if (!name) return NULL;
     
     zeroipc_memory_t* mem = calloc(1, sizeof(zeroipc_memory_t));
     if (!mem) {
         return NULL;
     }
+    mem->fd = -1;
+    mem->base = MAP_FAILED;
     
     mem->name = strdup(name);
-    
-    /* Open shared memory */
-    mem->fd = shm_open(name, O_RDWR, 0666);
-    if (mem->fd == -1) {
-        mem->last_error = ZEROIPC_ERROR_OPEN;
-        free(mem->name);
-        free(mem);
-        return NULL;
+    if (!mem->name) {
+        goto fail;
     }
     
-    /* Get size */
+    mem->fd = shm_open(name, O_RDWR, 0666);
+    if (mem->fd == -1) {
+        goto fail;
+    }
+    
     struct stat st;
-    if (fstat(mem->fd, &st) == -1) {
-        mem->last_error = ZEROIPC_ERROR_SIZE;
-        close(mem->fd);
-        free(mem->name);
-        free(mem);
-        return NULL;
+    if (fstat(mem->fd, &st) == -1 || (size_t)st.st_size < sizeof(zipc_table_header_t)) {
+        goto fail;
     }
     mem->size = st.st_size;
     
-    /* Map memory */
     mem->base = mmap(NULL, mem->size, PROT_READ | PROT_WRITE, MAP_SHARED, mem->fd, 0);
     if (mem->base == MAP_FAILED) {
-        mem->last_error = ZEROIPC_ERROR_MMAP;
-        close(mem->fd);
-        free(mem->name);
-        free(mem);
-        return NULL;
+        goto fail;
     }
     
-    /* Verify magic and version */
     zipc_table_header_t* header = get_header(mem);
-    if (header->magic != ZEROIPC_MAGIC) {
-        mem->last_error = ZEROIPC_ERROR_INVALID_MAGIC;
-        munmap(mem->base, mem->size);
-        close(mem->fd);
-        free(mem->name);
-        free(mem);
-        return NULL;
+    if (header->magic != ZEROIPC_MAGIC || header->version != ZEROIPC_VERSION) {
+        goto fail;
     }
-
-    if (header->version != ZEROIPC_VERSION) {
-        mem->last_error = ZEROIPC_ERROR_VERSION_MISMATCH;
-        munmap(mem->base, mem->size);
-        close(mem->fd);
-        free(mem->name);
-        free(mem);
-        return NULL;
-    }
-
-    /* Get max_entries from header; C++/Go write 0 here, so fall back to default */
+    
+    /* The creator fixed the table capacity (spec: 0 = implementation default). */
     mem->max_entries = header->max_entries ? header->max_entries : DEFAULT_ENTRIES;
     
+    /* Reject headers that describe more than is mapped: every later table
+     * scan and allocation trusts these fields. */
+    if (header->entry_count > mem->max_entries ||
+        header->memory_size > mem->size ||
+        calculate_table_size(mem->max_entries) > header->memory_size ||
+        header->next_offset > header->memory_size) {
+        goto fail;
+    }
+    
     return mem;
+
+fail:
+    /* Callers only see NULL, so last_error cannot be reported; free everything. */
+    if (mem->base != MAP_FAILED) munmap(mem->base, mem->size);
+    if (mem->fd != -1) close(mem->fd);
+    free(mem->name);
+    free(mem);
+    return NULL;
 }
 
 /* Close memory */

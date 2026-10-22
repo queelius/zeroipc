@@ -87,9 +87,7 @@ class Stack(Generic[T]):
 
             self.capacity = capacity
             # Layout: [Header(16)][data: T*capacity][pad][state: uint32*capacity]
-            total_size = (self.HEADER_SIZE
-                          + _align8(self.elem_size * capacity)
-                          + _STATE_SIZE * capacity)
+            total_size = self._layout_size(capacity)
 
             # Allocate in shared memory
             self.offset = memory.allocate(name, total_size)
@@ -110,13 +108,19 @@ class Stack(Generic[T]):
         else:
             # Open existing stack
             self.offset = entry.offset
-            self.capacity = capacity if capacity else self._read_capacity()
+            # The stored capacity is authoritative: it fixes where the state
+            # array lives. A caller-supplied value is only a consistency check.
+            self.capacity = self._read_capacity()
+            if capacity and capacity != self.capacity:
+                raise ValueError(f"Capacity mismatch: stack has {self.capacity}, "
+                                 f"requested {capacity}")
 
             # Verify element size matches
             stored_elem_size = self._read_elem_size()
             if stored_elem_size != self.elem_size:
                 raise ValueError(f"Element size mismatch: expected {self.elem_size}, "
                                 f"found {stored_elem_size}")
+            self._check_layout(entry.size)
 
         # Create numpy array view of data
         data_offset = self.offset + self.HEADER_SIZE
@@ -142,6 +146,17 @@ class Stack(Generic[T]):
         """Write header values."""
         header_data = struct.pack(self.HEADER_FORMAT, top, capacity, elem_size)
         self.memory.data[self.offset:self.offset + self.HEADER_SIZE] = header_data
+
+    def _layout_size(self, capacity: int) -> int:
+        """[Header(16)][data: elem*capacity][pad to 8][uint32 side array: capacity]"""
+        return self.HEADER_SIZE + _align8(self.elem_size * capacity) + _STATE_SIZE * capacity
+
+    def _check_layout(self, entry_size: int) -> None:
+        """Every later access trusts the stored capacity; it must describe a
+        layout that fits inside the space the table actually reserved."""
+        if self._layout_size(self.capacity) > entry_size:
+            raise ValueError(f"Stack layout (capacity {self.capacity}) exceeds its "
+                             f"table entry ({entry_size} bytes)")
 
     def _read_capacity(self) -> int:
         """Read capacity from header."""

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"sync/atomic"
 	"unsafe"
@@ -17,6 +18,12 @@ const StackHeaderSize = 16
 // format v2). Atomic side-arrays start on an 8-byte boundary so their atomics
 // are always naturally aligned regardless of element size.
 func align8(n int) int { return (n + 7) &^ 7 }
+
+// slotLayoutSize is the total size of a Queue or Stack (both have 16-byte
+// headers): [Header(16)][data: elem*capacity][pad to 8][uint32 side array].
+func slotLayoutSize(capacity, elemSize int) int {
+	return 16 + align8(capacity*elemSize) + capacity*4
+}
 
 // Per-slot states for the 4-state CAS protocol (matching C++):
 //
@@ -75,7 +82,7 @@ func NewStack[T Numeric](memory *Memory, name string, capacity int) (*Stack[T], 
 	}
 
 	// Layout: [Header(16)][data: T*capacity][pad][state: uint32*capacity]
-	totalSize := StackHeaderSize + align8(capacity*elemSize) + capacity*4
+	totalSize := slotLayoutSize(capacity, elemSize)
 	offset, err := memory.Allocate(name, totalSize)
 	if err != nil {
 		return nil, fmt.Errorf("failed to allocate: %w", err)
@@ -124,6 +131,13 @@ func OpenStack[T Numeric](memory *Memory, name string) (*Stack[T], error) {
 
 	if int(storedElemSize) != elemSize {
 		return nil, fmt.Errorf("element size mismatch: stored %d, expected %d", storedElemSize, elemSize)
+	}
+
+	// Every later access trusts capacity; it must describe a layout that fits
+	// inside the space the table actually reserved.
+	if capacity == 0 || capacity > math.MaxInt32 ||
+		slotLayoutSize(int(capacity), elemSize) > int(entry.Size) {
+		return nil, fmt.Errorf("stack layout (capacity %d) exceeds its table entry (%d bytes)", capacity, entry.Size)
 	}
 
 	return &Stack[T]{

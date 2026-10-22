@@ -23,8 +23,7 @@ public:
     };
 
     // Create new queue
-    Queue(Memory& memory, std::string_view name, size_t capacity)
-        : memory_(memory), name_(name) {
+    Queue(Memory& memory, std::string_view name, size_t capacity) {
 
         if (capacity == 0) {
             throw std::invalid_argument("Queue capacity must be greater than 0");
@@ -40,16 +39,11 @@ public:
         }
         capacity = std::bit_ceil(capacity);
 
-        // Check for overflow
-        size_t seq_array_size = sizeof(std::atomic<uint32_t>) * capacity;
-        if (capacity > (SIZE_MAX - sizeof(Header) - seq_array_size) / sizeof(T)) {
+        if (capacity > UINT32_MAX) {  // stored in a uint32 header field
             throw std::overflow_error("Queue capacity too large");
         }
 
-        // The sequence array is 8-aligned so its atomics are naturally aligned.
-        size_t seq_off = align_up(sizeof(T) * capacity, 8);
-        size_t total_size = sizeof(Header) + seq_off + seq_array_size;
-        size_t offset = memory.allocate(name, total_size);
+        size_t offset = memory.allocate(name, layout_size(capacity));
 
         header_ = memory.ptr_at<Header>(offset);
 
@@ -59,12 +53,7 @@ public:
         header_->capacity = capacity;
         header_->elem_size = sizeof(T);
 
-        data_ = reinterpret_cast<T*>(
-            reinterpret_cast<char*>(header_) + sizeof(Header));
-
-        // Sequence array lives after the data array (8-aligned)
-        sequence_ = reinterpret_cast<std::atomic<uint32_t>*>(
-            reinterpret_cast<char*>(data_) + seq_off);
+        bind_sections();
 
         // Initialize per-slot sequence numbers: sequence[i] = i
         for (size_t i = 0; i < capacity; i++) {
@@ -73,8 +62,7 @@ public:
     }
 
     // Open existing queue
-    Queue(Memory& memory, std::string_view name)
-        : memory_(memory), name_(name) {
+    Queue(Memory& memory, std::string_view name) {
 
         size_t offset, size;
         if (!memory.find(name, offset, size)) {
@@ -90,18 +78,20 @@ public:
         // Wrap-safety requires a power-of-two capacity (see the create
         // constructor). A non-power-of-two value means the segment was
         // written by a pre-amendment implementation; using it risks
-        // corruption at counter wraparound.
-        if ((header_->capacity & (header_->capacity - 1)) != 0) {
+        // corruption at counter wraparound. Zero (an uninitialised or
+        // corrupt header) would make every slot computation divide by zero.
+        if (!std::has_single_bit(header_->capacity)) {
             throw std::runtime_error(
-                "Queue capacity is not a power of two (created by an old implementation?)");
+                "Queue capacity is zero or not a power of two");
         }
 
-        data_ = reinterpret_cast<T*>(
-            reinterpret_cast<char*>(header_) + sizeof(Header));
+        // Every later access trusts capacity; it must describe a layout
+        // that fits inside the space the table actually reserved.
+        if (layout_size(header_->capacity) > size) {
+            throw std::runtime_error("Queue layout exceeds its table entry");
+        }
 
-        // Sequence array lives after the data array (8-aligned)
-        sequence_ = reinterpret_cast<std::atomic<uint32_t>*>(
-            reinterpret_cast<char*>(data_) + align_up(sizeof(T) * header_->capacity, 8));
+        bind_sections();
     }
 
     // Enqueue (lock-free MPMC, Vyukov-style bounded queue)
@@ -112,7 +102,9 @@ public:
             uint32_t tail = header_->tail.load(std::memory_order_relaxed);
             uint32_t slot = tail % cap;
             uint32_t seq = sequence_[slot].load(std::memory_order_acquire);
-            auto diff = static_cast<int32_t>(seq) - static_cast<int32_t>(tail);
+            // Subtract unsigned (wraps), then reinterpret: an int32 subtraction
+            // would overflow (UB) when the counters straddle 2^31.
+            auto diff = static_cast<int32_t>(seq - tail);
 
             if (diff == 0) {
                 // Slot is ready for writing; try to claim it
@@ -144,7 +136,7 @@ public:
             uint32_t head = header_->head.load(std::memory_order_relaxed);
             uint32_t slot = head % cap;
             uint32_t seq = sequence_[slot].load(std::memory_order_acquire);
-            auto diff = static_cast<int32_t>(seq) - static_cast<int32_t>(head + 1);
+            auto diff = static_cast<int32_t>(seq - (head + 1));
 
             if (diff == 0) {
                 // Slot contains data; try to claim it
@@ -194,8 +186,23 @@ public:
     size_t capacity() const { return header_->capacity; }
 
 private:
-    Memory& memory_;
-    std::string name_;
+    // Layout: [Header(16)][data: T*capacity][pad to 8][seq: uint32*capacity].
+    // The sequence array is 8-aligned so its atomics are naturally aligned.
+    static constexpr size_t seq_offset(size_t capacity) {
+        return align_up(sizeof(T) * capacity, 8);
+    }
+    static constexpr size_t layout_size(size_t capacity) {
+        return sizeof(Header) + seq_offset(capacity)
+             + sizeof(std::atomic<uint32_t>) * capacity;
+    }
+
+    void bind_sections() {
+        data_ = reinterpret_cast<T*>(
+            reinterpret_cast<char*>(header_) + sizeof(Header));
+        sequence_ = reinterpret_cast<std::atomic<uint32_t>*>(
+            reinterpret_cast<char*>(data_) + seq_offset(header_->capacity));
+    }
+
     Header* header_;
     T* data_;
     std::atomic<uint32_t>* sequence_;

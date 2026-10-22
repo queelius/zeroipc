@@ -40,16 +40,13 @@ public:
     static constexpr int MAX_SPINS = 10000;
 
     // Create new stack
-    Stack(Memory& memory, std::string_view name, size_t capacity)
-        : memory_(memory), name_(name) {
+    Stack(Memory& memory, std::string_view name, size_t capacity) {
+        // top is an int32 slot index, so every slot must be addressable by it.
+        if (capacity == 0 || capacity > static_cast<size_t>(INT32_MAX)) {
+            throw std::invalid_argument("Stack capacity must be in [1, INT32_MAX]");
+        }
 
-        // Layout: [Header(16)][data: T*capacity][pad][state: atomic<uint32_t>*capacity]
-        // The state array is 8-aligned so its atomics are always naturally aligned.
-        size_t state_off = align_up(sizeof(T) * capacity, 8);
-        size_t total_size = sizeof(Header)
-                          + state_off
-                          + sizeof(std::atomic<uint32_t>) * capacity;
-        size_t offset = memory.allocate(name, total_size);
+        size_t offset = memory.allocate(name, layout_size(capacity));
 
         header_ = memory.ptr_at<Header>(offset);
 
@@ -59,11 +56,7 @@ public:
         header_->elem_size = sizeof(T);
         header_->reserved = 0;
 
-        data_ = reinterpret_cast<T*>(
-            reinterpret_cast<char*>(header_) + sizeof(Header));
-
-        state_ = reinterpret_cast<std::atomic<uint32_t>*>(
-            reinterpret_cast<char*>(data_) + state_off);
+        bind_sections();
 
         // Initialize all slot states to EMPTY
         for (size_t i = 0; i < capacity; ++i) {
@@ -73,8 +66,7 @@ public:
     }
 
     // Open existing stack
-    Stack(Memory& memory, std::string_view name)
-        : memory_(memory), name_(name) {
+    Stack(Memory& memory, std::string_view name) {
 
         size_t offset, size;
         if (!memory.find(name, offset, size)) {
@@ -87,11 +79,15 @@ public:
             throw std::runtime_error("Type size mismatch");
         }
 
-        data_ = reinterpret_cast<T*>(
-            reinterpret_cast<char*>(header_) + sizeof(Header));
+        // Every later access trusts capacity; it must describe a layout
+        // that fits inside the space the table actually reserved.
+        if (header_->capacity == 0 ||
+            header_->capacity > static_cast<uint32_t>(INT32_MAX) ||
+            layout_size(header_->capacity) > size) {
+            throw std::runtime_error("Stack layout exceeds its table entry");
+        }
 
-        state_ = reinterpret_cast<std::atomic<uint32_t>*>(
-            reinterpret_cast<char*>(data_) + align_up(sizeof(T) * header_->capacity, 8));
+        bind_sections();
     }
 
     // Push (lock-free with per-slot CAS)
@@ -260,8 +256,23 @@ public:
     size_t capacity() const { return header_->capacity; }
 
 private:
-    Memory& memory_;
-    std::string name_;
+    // Layout: [Header(16)][data: T*capacity][pad to 8][state: uint32*capacity].
+    // The state array is 8-aligned so its atomics are naturally aligned.
+    static constexpr size_t state_offset(size_t capacity) {
+        return align_up(sizeof(T) * capacity, 8);
+    }
+    static constexpr size_t layout_size(size_t capacity) {
+        return sizeof(Header) + state_offset(capacity)
+             + sizeof(std::atomic<uint32_t>) * capacity;
+    }
+
+    void bind_sections() {
+        data_ = reinterpret_cast<T*>(
+            reinterpret_cast<char*>(header_) + sizeof(Header));
+        state_ = reinterpret_cast<std::atomic<uint32_t>*>(
+            reinterpret_cast<char*>(data_) + state_offset(header_->capacity));
+    }
+
     Header* header_;
     T* data_;
     std::atomic<uint32_t>* state_;

@@ -107,7 +107,12 @@ zeroipc_queue_t* zeroipc_queue_open(zeroipc_memory_t* mem, const char* name) {
     strncpy(queue->name, name, sizeof(queue->name) - 1);
 
     queue->header = (queue_header_t*)((char*)zeroipc_memory_base(mem) + offset);
-    if (queue->header->capacity == 0 || queue->header->elem_size == 0) {
+    /* Every later access trusts capacity and elem_size; they must describe
+     * a layout that fits inside the space the table actually reserved. */
+    if (queue->header->capacity == 0 || queue->header->elem_size == 0 ||
+        sizeof(queue_header_t)
+            + ZIPC_ALIGN8((size_t)queue->header->elem_size * queue->header->capacity)
+            + sizeof(uint32_t) * (size_t)queue->header->capacity > size) {
         free(queue);
         return NULL;
     }
@@ -139,7 +144,7 @@ int zeroipc_queue_push(zeroipc_queue_t* queue, const void* value) {
         uint32_t tail = atomic_load_explicit(&queue->header->tail, memory_order_relaxed);
         uint32_t slot = tail % cap;
         uint32_t s = atomic_load_explicit(&queue->seq[slot], memory_order_acquire);
-        int32_t diff = (int32_t)s - (int32_t)tail;
+        int32_t diff = (int32_t)(s - tail);  /* unsigned wrap, then reinterpret */
 
         if (diff == 0) {
             if (atomic_compare_exchange_weak_explicit(
@@ -166,7 +171,7 @@ int zeroipc_queue_pop(zeroipc_queue_t* queue, void* value) {
         uint32_t head = atomic_load_explicit(&queue->header->head, memory_order_relaxed);
         uint32_t slot = head % cap;
         uint32_t s = atomic_load_explicit(&queue->seq[slot], memory_order_acquire);
-        int32_t diff = (int32_t)s - (int32_t)(head + 1);
+        int32_t diff = (int32_t)(s - (head + 1));
 
         if (diff == 0) {
             if (atomic_compare_exchange_weak_explicit(

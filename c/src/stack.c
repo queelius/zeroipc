@@ -113,7 +113,12 @@ zeroipc_stack_t* zeroipc_stack_open(zeroipc_memory_t* mem, const char* name) {
     strncpy(stack->name, name, sizeof(stack->name) - 1);
 
     stack->header = (stack_header_t*)((char*)zeroipc_memory_base(mem) + offset);
-    if (stack->header->capacity == 0 || stack->header->elem_size == 0) {
+    /* Every later access trusts capacity and elem_size; they must describe
+     * a layout that fits inside the space the table actually reserved. */
+    if (stack->header->capacity == 0 || stack->header->elem_size == 0 ||
+        sizeof(stack_header_t)
+            + ZIPC_ALIGN8((size_t)stack->header->elem_size * stack->header->capacity)
+            + sizeof(uint32_t) * (size_t)stack->header->capacity > size) {
         free(stack);
         return NULL;
     }

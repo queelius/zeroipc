@@ -88,9 +88,7 @@ class Queue(Generic[T]):
 
             self.capacity = capacity
             # Layout: [Header(16)][data: T*capacity][pad][seq: uint32*capacity]
-            total_size = (self.HEADER_SIZE
-                          + _align8(self.elem_size * capacity)
-                          + _SEQ_SIZE * capacity)
+            total_size = self._layout_size(capacity)
 
             # Allocate in shared memory
             self.offset = memory.allocate(name, total_size)
@@ -117,16 +115,18 @@ class Queue(Generic[T]):
 
             # Wrap-safety requires a power-of-two capacity (see creation
             # above). A non-power-of-two value means a pre-amendment writer.
-            if self.capacity & (self.capacity - 1):
+            # Zero (an uninitialised or corrupt header) would make every slot
+            # computation divide by zero.
+            if self.capacity <= 0 or self.capacity & (self.capacity - 1):
                 raise ValueError(
-                    f"Queue capacity {self.capacity} is not a power of two "
-                    "(created by an old implementation?)")
+                    f"Queue capacity {self.capacity} is zero or not a power of two")
 
             # Verify element size matches
             stored_elem_size = self._read_elem_size()
             if stored_elem_size != self.elem_size:
                 raise ValueError(f"Element size mismatch: expected {self.elem_size}, "
                                 f"found {stored_elem_size}")
+            self._check_layout(entry.size)
 
         # Create numpy array view of data
         data_offset = self.offset + self.HEADER_SIZE
@@ -164,6 +164,17 @@ class Queue(Generic[T]):
     def _write_tail(self, tail: int):
         """Write tail to header."""
         struct.pack_into('I', self.memory.data, self._tail_off, tail)
+
+    def _layout_size(self, capacity: int) -> int:
+        """[Header(16)][data: elem*capacity][pad to 8][uint32 side array: capacity]"""
+        return self.HEADER_SIZE + _align8(self.elem_size * capacity) + _SEQ_SIZE * capacity
+
+    def _check_layout(self, entry_size: int) -> None:
+        """Every later access trusts the stored capacity; it must describe a
+        layout that fits inside the space the table actually reserved."""
+        if self._layout_size(self.capacity) > entry_size:
+            raise ValueError(f"Queue layout (capacity {self.capacity}) exceeds its "
+                             f"table entry ({entry_size} bytes)")
 
     def _read_capacity(self) -> int:
         """Read capacity from header."""

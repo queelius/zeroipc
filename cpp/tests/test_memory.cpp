@@ -70,6 +70,39 @@ TEST_F(MemoryTest, CustomTableSize) {
     mem.unlink();
 }
 
+TEST_F(MemoryTest, OpenHonorsCreatorMaxEntries) {
+    // The table capacity is fixed by the creator and recorded in the header.
+    // An opener that asks for (or defaults to) a different max_entries must
+    // use the stored value: a larger one would let it add entries past the
+    // end of the table, on top of the first structure's data.
+    Memory creator(test_name, 1024 * 1024, 4);
+    size_t victim = creator.allocate("victim", 64);
+    std::memset(creator.at(victim), 0xAA, 64);
+
+    Memory opener(test_name);  // default max_entries (64)
+    EXPECT_EQ(opener.table()->max_entries(), 4);
+
+    for (int i = 1; i < 4; ++i) {
+        opener.allocate("e" + std::to_string(i), 8);
+    }
+    EXPECT_THROW(opener.allocate("overflow", 8), std::runtime_error);
+
+    auto* bytes = static_cast<unsigned char*>(creator.at(victim));
+    for (size_t i = 0; i < 64; ++i) {
+        ASSERT_EQ(bytes[i], 0xAA) << "victim byte " << i << " overwritten";
+    }
+}
+
+TEST_F(MemoryTest, OpenRejectsHeaderLargerThanMapping) {
+    {
+        Memory creator(test_name, 64 * 1024);
+        // Corrupt the header: claim more memory than the segment holds.
+        auto* hdr = static_cast<Table::Header*>(creator.data());
+        hdr->memory_size = 1ull << 40;
+    }
+    EXPECT_THROW(Memory opener(test_name), std::runtime_error);
+}
+
 TEST_F(MemoryTest, AtMethod) {
     Memory mem(test_name, 1024);
     

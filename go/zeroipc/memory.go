@@ -86,8 +86,13 @@ func OpenMemory(name string, maxEntries int) (*Memory, error) {
 		return nil, err
 	}
 
-	// Open existing table
-	m.table = NewTable(m.data, maxEntries, m.size, false)
+	table, err := openTable(m.data, maxEntries, m.size)
+	if err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.table = table
+	m.maxEntries = table.MaxEntries() // an opener adopts the creator's value
 
 	return m, nil
 }

@@ -493,15 +493,16 @@ void test_section_alignment() {
     printf("  ✓ Section alignment layout passed\n");
 }
 
-/* Regression for the 2^32 counter wraparound. head/tail increase
- * monotonically and wrap; with a power-of-two capacity the slot mapping
- * counter % capacity is continuous across the wrap. Seed the counters just
- * below UINT32_MAX (with matching per-slot sequence numbers, seq[pos % cap]
- * = pos) and stream elements across the boundary in FIFO order. */
-void test_queue_wraparound() {
-    printf("Testing queue 2^32 counter wraparound...\n");
-
-    zeroipc_memory_t* mem = zeroipc_memory_create("/test_qs_wrap", 1024*1024, 64);
+/* Regression for counter wraparound. head/tail increase monotonically and
+ * wrap at 2^32; with a power-of-two capacity the slot mapping
+ * counter % capacity is continuous across the wrap. At 2^31 the counters
+ * change sign as int32, so the seq/counter difference must be computed in
+ * unsigned arithmetic and then reinterpreted (an int32 subtraction there is
+ * signed overflow). Seed the counters at T0 (with matching per-slot sequence
+ * numbers, seq[pos % cap] = pos) and step them across the boundary, probing
+ * empty and full at every position, then stream whole generations. */
+static void queue_stream_across(const char* shm, uint32_t T0) {
+    zeroipc_memory_t* mem = zeroipc_memory_create(shm, 1024*1024, 64);
     assert(mem != NULL);
 
     enum { CAP = 8 };
@@ -517,17 +518,39 @@ void test_queue_wraparound() {
     _Atomic uint32_t* seq =
         (_Atomic uint32_t*)(base + 16 + TEST_ALIGN8(sizeof(uint32_t) * CAP));
 
-    /* Position both counters 4 increments before the wrap. */
-    const uint32_t T0 = 0xFFFFFFFCu;
     atomic_store(head, T0);
     atomic_store(tail, T0);
     for (uint32_t k = 0; k < CAP; ++k) {
-        uint32_t pos = T0 + k;  /* wraps through 0 */
+        uint32_t pos = T0 + k;
         atomic_store(&seq[pos % CAP], pos);
     }
 
-    /* Stream 3 full generations through the queue, crossing the wrap. */
-    uint32_t next_in = 0, next_out = 0;
+    uint32_t next_in = 0, next_out = 0, v = 0, junk = 0xDEADu;
+
+    /* Step head one position at a time, probing "empty" at each step. */
+    for (uint32_t i = 0; i < CAP; ++i) {
+        assert(zeroipc_queue_pop(q, &v) != ZEROIPC_OK);
+        assert(zeroipc_queue_push(q, &next_in) == ZEROIPC_OK);
+        ++next_in;
+        assert(zeroipc_queue_pop(q, &v) == ZEROIPC_OK && v == next_out++);
+    }
+
+    /* Keep the queue full while stepping tail, probing "full" each step. */
+    for (uint32_t i = 0; i < CAP; ++i) {
+        assert(zeroipc_queue_push(q, &next_in) == ZEROIPC_OK);
+        ++next_in;
+    }
+    for (uint32_t i = 0; i < CAP; ++i) {
+        assert(zeroipc_queue_push(q, &junk) != ZEROIPC_OK);
+        assert(zeroipc_queue_pop(q, &v) == ZEROIPC_OK && v == next_out++);
+        assert(zeroipc_queue_push(q, &next_in) == ZEROIPC_OK);
+        ++next_in;
+    }
+    while (zeroipc_queue_pop(q, &v) == ZEROIPC_OK) {
+        assert(v == next_out++);
+    }
+
+    /* Stream 3 full generations through the queue. */
     for (int round = 0; round < 3; ++round) {
         for (uint32_t i = 0; i < CAP; ++i) {
             assert(zeroipc_queue_push(q, &next_in) == ZEROIPC_OK);
@@ -535,19 +558,24 @@ void test_queue_wraparound() {
         }
         assert(zeroipc_queue_full(q));
         for (uint32_t i = 0; i < CAP; ++i) {
-            uint32_t v = 0;
             assert(zeroipc_queue_pop(q, &v) == ZEROIPC_OK);
-            assert(v == next_out);  /* FIFO order across the wrap */
+            assert(v == next_out);  /* FIFO order across the boundary */
             ++next_out;
         }
         assert(zeroipc_queue_empty(q));
     }
-    assert(atomic_load(tail) < T0);  /* counters wrapped past zero */
+    assert(next_out == next_in);
+    assert(atomic_load(tail) == T0 + next_in);
 
     zeroipc_queue_close(q);
     zeroipc_memory_close(mem);
-    zeroipc_memory_unlink("/test_qs_wrap");
+    zeroipc_memory_unlink(shm);
+}
 
+void test_queue_wraparound() {
+    printf("Testing queue counter wraparound (2^32 and 2^31)...\n");
+    queue_stream_across("/test_qs_wrap32", 0xFFFFFFFCu);
+    queue_stream_across("/test_qs_wrap31", 0x7FFFFFFCu);
     printf("  ✓ Queue wraparound passed\n");
 }
 
@@ -605,6 +633,40 @@ void test_crashed_peer() {
     printf("  ✓ Crash-safety passed\n");
 }
 
+/* Open paths must reject shared-memory metadata that cannot describe a
+ * valid layout (uninitialised or corrupt headers): every later access trusts
+ * it, so accepting it means reads and writes outside the mapping. */
+void test_open_validation() {
+    printf("Testing open-path validation...\n");
+
+    zeroipc_memory_t* mem = zeroipc_memory_create("/test_qs_openval", 64*1024, 64);
+    assert(mem != NULL);
+    char* base = (char*)zeroipc_memory_base(mem);
+
+    /* A 64-byte entry whose 16-byte header claims capacity 1024. */
+    size_t off = 0;
+    assert(zeroipc_table_add(mem, "rawq", 64, &off) == ZEROIPC_OK);
+    uint32_t* qh = (uint32_t*)(base + off);
+    qh[2] = 1024;  /* capacity */
+    qh[3] = 4;     /* elem_size */
+    assert(zeroipc_queue_open(mem, "rawq") == NULL);
+
+    assert(zeroipc_table_add(mem, "raws", 64, &off) == ZEROIPC_OK);
+    uint32_t* sh = (uint32_t*)(base + off);
+    sh[1] = 1024;  /* capacity */
+    sh[2] = 4;     /* elem_size */
+    assert(zeroipc_stack_open(mem, "raws") == NULL);
+
+    /* Table header claiming more memory than is mapped. */
+    *(uint64_t*)(base + 16) = (uint64_t)1 << 40;  /* memory_size */
+    assert(zeroipc_memory_open("/test_qs_openval") == NULL);
+
+    zeroipc_memory_close(mem);
+    zeroipc_memory_unlink("/test_qs_openval");
+
+    printf("  ✓ Open-path validation passed\n");
+}
+
 int main() {
     printf("=== ZeroIPC C Queue/Stack Tests ===\n\n");
 
@@ -612,6 +674,7 @@ int main() {
     test_stack_basic();
     test_section_alignment();
     test_queue_wraparound();
+    test_open_validation();
     test_crashed_peer();
     test_queue_concurrent();
     test_queue_mpmc();

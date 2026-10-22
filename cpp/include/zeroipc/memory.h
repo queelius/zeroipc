@@ -44,6 +44,7 @@ public:
         
         // Initialize table
         table_ = std::make_unique<Table>(memory_, max_entries_, size_, owner_);
+        max_entries_ = table_->max_entries();  // an opener adopts the creator's value
     }
     
     ~Memory() {

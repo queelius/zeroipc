@@ -50,6 +50,7 @@ class Memory:
         # Initialize table
         from .table import Table
         self.table = Table(memoryview(self.mmap), self.max_entries, self.owner, self.size)
+        self.max_entries = self.table.max_entries  # an opener adopts the creator's value
     
     def _create(self):
         """Create new shared memory"""

@@ -433,8 +433,8 @@ class TestSetEdgeCases:
         finally:
             Memory.unlink(shm_name)
 
-    def test_clear_not_implemented(self):
-        """Test that clear() is not implemented."""
+    def test_clear(self):
+        """clear() (quiescent) removes every element and frees every slot."""
         shm_name = f"/test_set_clear_{os.getpid()}"
 
         try:
@@ -444,8 +444,11 @@ class TestSetEdgeCases:
             set_obj.insert(10)
             set_obj.insert(20)
 
-            with pytest.raises(NotImplementedError):
-                set_obj.clear()
+            set_obj.clear()
+            assert set_obj.size() == 0
+            assert 10 not in set_obj
+            assert 20 not in set_obj
+            assert set_obj.insert(30)
 
         finally:
             Memory.unlink(shm_name)
@@ -467,8 +470,13 @@ class TestSetEdgeCases:
             assert set_obj.insert(capacity) == False
             assert set_obj.size() == capacity
 
-            # Remove one and add again
+            # An erased element keeps its slot: re-inserting it succeeds,
+            # but a never-seen element finds no free slot (until clear()).
             set_obj.remove(0)
+            assert set_obj.insert(capacity) == False
+            assert set_obj.insert(0) == True
+
+            set_obj.clear()
             assert set_obj.insert(capacity) == True
 
         finally:

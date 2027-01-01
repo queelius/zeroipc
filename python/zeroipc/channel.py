@@ -90,14 +90,8 @@ class Channel:
         self.capacity = actual_capacity
         self.unbuffered = (actual_capacity == 0)
 
-        # Vyukov MPMC queue uses all N slots but requires capacity >= 2
-        # for the sequence number arithmetic to be correct.
-        # For unbuffered channels (capacity 0), we need queue capacity 2
-        # For buffered channels (capacity N), we need queue capacity max(N, 2)
-        if actual_capacity == 0:
-            queue_capacity = 2  # Unbuffered: minimum 2 for Vyukov
-        else:
-            queue_capacity = max(actual_capacity, 2)  # Minimum 2 for Vyukov
+        # An unbuffered channel hands its values over through a queue too.
+        queue_capacity = max(actual_capacity, 1)
 
         if open_existing:
             # Try to find existing channel
@@ -202,8 +196,8 @@ class Channel:
             if self._is_closed():
                 return False
 
-            # Enforce channel's logical capacity (may be less than queue's
-            # physical capacity when Vyukov minimum of 2 exceeds requested)
+            # The queue rounds its capacity up, so it may have room for more
+            # than this channel was asked to hold.
             if self._queue.size() < self.capacity and self._queue.push(value):
                 return True
 

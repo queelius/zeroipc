@@ -88,10 +88,9 @@ void test_maximum_queue_capacity() {
         char data[1024];
     } TestStruct;
     
-    // Calculate maximum capacity
-    size_t overhead = 1024;
-    size_t max_capacity = (mem_size - overhead) / sizeof(TestStruct) - 1;
-    size_t test_capacity = max_capacity - 100; // Leave margin
+    // The largest power of two that fits (capacities are rounded up to one)
+    size_t test_capacity = 65536;
+    assert(2 * test_capacity * sizeof(TestStruct) > mem_size);
     
     zeroipc_queue_t* queue = zeroipc_queue_create(mem, "maxq", sizeof(TestStruct), test_capacity);
     assert(queue != NULL);
@@ -274,10 +273,10 @@ void test_concurrent_near_capacity() {
     printf("Testing concurrent operations near capacity...\n");
     
     zeroipc_memory_t* mem = zeroipc_memory_create("/test_boundary", 10*1024*1024, 64);
-    zeroipc_queue_t* queue = zeroipc_queue_create(mem, "concurrent", sizeof(int), 100);
+    zeroipc_queue_t* queue = zeroipc_queue_create(mem, "concurrent", sizeof(int), 128);
     
     // Fill to near capacity
-    for (int i = 0; i < 98; i++) {
+    for (int i = 0; i < 127; i++) {
         assert(zeroipc_queue_push(queue, &i) == ZEROIPC_OK);
     }
     

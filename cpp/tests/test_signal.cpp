@@ -5,6 +5,8 @@
 #include <vector>
 #include <atomic>
 #include <unistd.h>
+#include <future>
+#include <stdexcept>
 #include "test_config.h"
 
 using namespace zeroipc::test;
@@ -20,6 +22,21 @@ TEST_F(SignalTest, BasicGetSet) {
 
     sig.set(100);
     EXPECT_EQ(sig.get(), 100);
+}
+
+// The cross-process mutex must be released even if the update function
+// throws; otherwise every process deadlocks on the signal's next access.
+TEST_F(SignalTest, UpdateReleasesLockWhenFunctionThrows) {
+    zeroipc::Memory mem(shm_name_, 1024 * 1024);
+    zeroipc::Signal<int> sig(mem, "test_signal", 1);
+
+    EXPECT_THROW(sig.update([](int) -> int { throw std::runtime_error("boom"); }),
+                 std::runtime_error);
+
+    auto reader = std::async(std::launch::async, [&] { return sig.get(); });
+    ASSERT_EQ(reader.wait_for(std::chrono::seconds(2)), std::future_status::ready)
+        << "get() blocked: update() leaked the signal's mutex";
+    EXPECT_EQ(reader.get(), 1);
 }
 
 TEST_F(SignalTest, VersionIncrementsOnSet) {

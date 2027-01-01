@@ -91,7 +91,7 @@ TEST_F(MemoryBoundaryTest, MaximumQueueCapacity) {
     TestStruct ts;
     std::fill(std::begin(ts.data), std::end(ts.data), 'X');
     
-    // Fill to capacity (Vyukov queue uses all capacity slots)
+    // Fill to capacity (all slots are used)
     size_t pushed = 0;
     while (queue.push(ts)) {
         pushed++;
@@ -312,7 +312,7 @@ TEST_F(MemoryBoundaryTest, ConcurrentNearCapacity) {
     Memory mem("/test_boundary", 10 * 1024 * 1024);
     Queue<int> queue(mem, "concurrent", 100); // Small queue (rounds to 128)
 
-    // Fill queue to one below actual capacity (Vyukov queue uses all N slots)
+    // Fill queue to one below actual capacity (all N slots are used)
     for (int i = 0; i < static_cast<int>(queue.capacity()) - 1; i++) {
         ASSERT_TRUE(queue.push(i));
     }
@@ -385,9 +385,9 @@ TEST_F(MemoryBoundaryTest, StressTestMemoryBarriers) {
         EXPECT_EQ(*s->pop(), 84);
     }
 }
-// ========== FORMAT V2 SECTION ALIGNMENT (LAYOUT REGRESSION) ==========
-// Format v2 requires the queue's sequence array and the stack's slot-state
-// array to start at header(16) + align8(elem_size * capacity). These tests
+// ========== SECTION ALIGNMENT (LAYOUT REGRESSION) ==========
+// The queue's slots and the stack's next-link array start at
+// header + align8(elem_size * capacity) (header: queue 16, stack 32). These tests
 // recompute that offset from the spec formula and verify, via raw memory
 // reads at the computed address, that the implementation actually placed
 // the side arrays there. If the layout rule ever drifts, the raw reads
@@ -411,17 +411,20 @@ void expect_queue_section_layout(Memory& mem, const std::string& name,
 
     // Spec formula, independent of the implementation's internal pointers
     const size_t side_off = 16 + align_up(sizeof(T) * actual_cap, 8);
-    EXPECT_EQ(size, side_off + actual_cap * sizeof(uint32_t))
+    EXPECT_EQ(size, side_off + 2 * actual_cap * sizeof(uint64_t))
         << "table entry size wrong for elem_size " << sizeof(T);
 
-    // Vyukov invariant: seq[i] == i immediately after creation. Finding
-    // those values at the spec-computed offset proves placement.
+    // Fresh: slot i waits for turn i and holds no node (NIL); the nodes after
+    // the slots are free (0). Finding that at the spec-computed offsets proves
+    // placement.
     const char* base = static_cast<const char*>(mem.base());
     for (size_t i = 0; i < actual_cap; ++i) {
-        uint32_t seq;
-        std::memcpy(&seq, base + offset + side_off + i * 4, 4);
-        EXPECT_EQ(seq, static_cast<uint32_t>(i))
-            << "seq[" << i << "] not at spec offset for elem_size " << sizeof(T);
+        uint64_t slot, node;
+        std::memcpy(&slot, base + offset + side_off + i * 8, 8);
+        std::memcpy(&node, base + offset + side_off + (actual_cap + i) * 8, 8);
+        EXPECT_EQ(slot, uint64_t{i} << 32 | 0xFFFFFFFFu)
+            << "slot " << i << " not at spec offset for elem_size " << sizeof(T);
+        EXPECT_EQ(node, 0u);
     }
 }
 
@@ -433,25 +436,45 @@ void expect_stack_section_layout(Memory& mem, const std::string& name,
     size_t offset = 0, size = 0;
     ASSERT_TRUE(mem.find(name, offset, size));
 
-    const size_t side_off = 16 + align_up(sizeof(T) * cap, 8);
+    // Format v3: 32-byte header, then data, then the next-link array.
+    const size_t side_off = 32 + align_up(sizeof(T) * cap, 8);
     EXPECT_EQ(size, side_off + cap * sizeof(uint32_t))
         << "table entry size wrong for elem_size " << sizeof(T);
 
-    ASSERT_TRUE(s.push(static_cast<T>(1)));
-    ASSERT_TRUE(s.push(static_cast<T>(2)));
-
     const char* base = static_cast<const char*>(mem.base());
-    auto state_at = [&](size_t i) {
+    auto next_at = [&](size_t i) {
         uint32_t v;
         std::memcpy(&v, base + offset + side_off + i * 4, 4);
         return v;
     };
-    EXPECT_EQ(state_at(0), Stack<T>::SLOT_READY);
-    EXPECT_EQ(state_at(1), Stack<T>::SLOT_READY);
-    EXPECT_EQ(state_at(2), Stack<T>::SLOT_EMPTY);
+    auto list_index = [&](size_t field_off) {
+        uint64_t w;
+        std::memcpy(&w, base + offset + field_off, 8);
+        return static_cast<uint32_t>(w);
+    };
+    constexpr uint32_t NIL = Stack<T>::NIL;
 
+    // Fresh: every node on the free list in index order; no items.
+    EXPECT_EQ(list_index(0), NIL);  // head
+    EXPECT_EQ(list_index(8), 0u);   // free
+    for (size_t i = 0; i + 1 < cap; ++i) {
+        EXPECT_EQ(next_at(i), i + 1) << "free chain broken at node " << i;
+    }
+    EXPECT_EQ(next_at(cap - 1), NIL);
+
+    // Two pushes take nodes 0 then 1; the item list is 1 -> 0 -> NIL.
+    ASSERT_TRUE(s.push(static_cast<T>(1)));
+    ASSERT_TRUE(s.push(static_cast<T>(2)));
+    EXPECT_EQ(list_index(0), 1u);
+    EXPECT_EQ(next_at(1), 0u);
+    EXPECT_EQ(next_at(0), NIL);
+    EXPECT_EQ(list_index(8), 2u);
+
+    // A pop returns node 1 to the front of the free list.
     ASSERT_TRUE(s.pop().has_value());
-    EXPECT_EQ(state_at(1), Stack<T>::SLOT_EMPTY);
+    EXPECT_EQ(list_index(0), 0u);
+    EXPECT_EQ(list_index(8), 1u);
+    EXPECT_EQ(next_at(1), 2u);
 }
 
 } // namespace

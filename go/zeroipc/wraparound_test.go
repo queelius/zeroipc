@@ -1,10 +1,9 @@
 package zeroipc
 
-// Regression for the 2^32 counter wraparound. head/tail increase
-// monotonically and wrap; with a power-of-two capacity the slot mapping
-// counter % capacity is continuous across the wrap. Seed the counters just
-// below MaxUint32 (with matching per-slot sequence numbers, seq[pos % cap]
-// = pos) and stream elements across the boundary in FIFO order.
+// Regression for turn wraparound at 2^32. head/tail increase monotonically and
+// wrap; with a power-of-two capacity the slot mapping turn % capacity is
+// continuous across the wrap. Seed the counters just below MaxUint32 (with
+// matching slots) and stream elements across the boundary in FIFO order.
 
 import (
 	"fmt"
@@ -42,8 +41,8 @@ func TestQueueWraparoundAt2To32(t *testing.T) {
 	data := mem.Data()
 	head := (*uint32)(unsafe.Pointer(&data[base]))
 	tail := (*uint32)(unsafe.Pointer(&data[base+4]))
-	seqAt := func(i uint32) *uint32 {
-		return (*uint32)(unsafe.Pointer(&data[base+QueueHeaderSize+align8(4*cap)+int(i)*4]))
+	slotAt := func(i uint32) *uint64 {
+		return (*uint64)(unsafe.Pointer(&data[base+QueueHeaderSize+align8(4*cap)+int(i)*8]))
 	}
 
 	// Position both counters 4 increments before the wrap.
@@ -51,8 +50,8 @@ func TestQueueWraparoundAt2To32(t *testing.T) {
 	atomic.StoreUint32(head, t0)
 	atomic.StoreUint32(tail, t0)
 	for k := uint32(0); k < cap; k++ {
-		pos := t0 + k // wraps through 0
-		atomic.StoreUint32(seqAt(pos%cap), pos)
+		turn := t0 + k // wraps through 0
+		atomic.StoreUint64(slotAt(turn%cap), uint64(turn)<<32|0xFFFFFFFF)
 	}
 
 	// Stream 3 full generations through the queue, crossing the wrap.

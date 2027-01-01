@@ -2,7 +2,7 @@
 C FFI backend for atomic queue/stack operations.
 
 Loads libzeroipc_ffi.so at import time. If not found, AVAILABLE is False
-and callers fall back to pure-Python struct.pack_into (SPSC-only).
+and Queue and Stack refuse to work.
 """
 
 import ctypes
@@ -19,12 +19,23 @@ MISMATCH = -2
 INVALID = -3
 
 
+def require(structure):
+    """Queue and Stack need real atomics; say how to get them."""
+    if not AVAILABLE:
+        raise RuntimeError(
+            f"zeroipc.{structure} needs libzeroipc_ffi.so for cross-process atomic "
+            "operations, and it was not loaded (searched ZEROIPC_FFI_LIB, the "
+            "package directory, the in-tree c/ build, and the system library "
+            "path). Build it with `make -C c shared` or point ZEROIPC_FFI_LIB "
+            "at it.")
+
+
 def _check_rc(rc, op="operation"):
     """Check FFI return code, raising on mismatch/invalid errors."""
     if rc == MISMATCH:
         raise ValueError(f"FFI {op}: elem_size mismatch between Python and shared memory")
     if rc == INVALID:
-        raise ValueError(f"FFI {op}: invalid header (capacity or elem_size is 0)")
+        raise ValueError(f"FFI {op}: invalid header, or memory that is closed")
 
 
 def _find_library():
@@ -58,10 +69,13 @@ def _setup_functions():
     c_uint32 = ctypes.c_uint32
     c_int = ctypes.c_int
 
-    # Queue
     for fn_name, argtypes, restype in [
-        ("zeroipc_raw_queue_push", [c_void_p, c_size_t, c_void_p, c_uint32], c_int),
-        ("zeroipc_raw_queue_pop", [c_void_p, c_size_t, c_void_p, c_uint32], c_int),
+        # Peer
+        ("zeroipc_raw_peer_open", [c_int], c_void_p),
+        ("zeroipc_raw_peer_close", [c_void_p], None),
+        # Queue
+        ("zeroipc_raw_queue_push", [c_void_p, c_size_t, c_void_p, c_void_p, c_uint32], c_int),
+        ("zeroipc_raw_queue_pop", [c_void_p, c_size_t, c_void_p, c_void_p, c_uint32], c_int),
         ("zeroipc_raw_queue_size", [c_void_p, c_size_t], c_uint32),
         ("zeroipc_raw_queue_empty", [c_void_p, c_size_t], c_int),
         ("zeroipc_raw_queue_full", [c_void_p, c_size_t], c_int),
@@ -101,12 +115,23 @@ def _base_ptr(memory):
         ctypes.c_char.from_buffer(memory.mmap, 0)))
 
 
+# --- Who this process is to the others on a segment (c/src/peer.h) ---
+
+def peer_open(fd):
+    """Become a peer on the segment open as fd; None without the library."""
+    return _lib.zeroipc_raw_peer_open(fd) if AVAILABLE else None
+
+
+def peer_close(peer):
+    _lib.zeroipc_raw_peer_close(peer)
+
+
 # --- Queue operations ---
 
 def queue_push(memory, offset, value_bytes, elem_size):
     base = _base_ptr(memory)
     buf = (ctypes.c_char * elem_size).from_buffer_copy(value_bytes)
-    rc = _lib.zeroipc_raw_queue_push(base, offset, buf, elem_size)
+    rc = _lib.zeroipc_raw_queue_push(base, offset, memory.peer, buf, elem_size)
     _check_rc(rc, "queue_push")
     return rc
 
@@ -114,7 +139,7 @@ def queue_push(memory, offset, value_bytes, elem_size):
 def queue_pop(memory, offset, elem_size):
     base = _base_ptr(memory)
     buf = (ctypes.c_char * elem_size)()
-    rc = _lib.zeroipc_raw_queue_pop(base, offset, buf, elem_size)
+    rc = _lib.zeroipc_raw_queue_pop(base, offset, memory.peer, buf, elem_size)
     _check_rc(rc, "queue_pop")
     return rc, bytes(buf) if rc == OK else None
 

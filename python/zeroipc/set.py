@@ -1,26 +1,34 @@
 """
-Lock-free hash set implementation for shared memory.
+Lock-free hash set in shared memory.
 
-This module provides a hash set data structure that works in shared memory
-based on the Map implementation with dummy values.
+Binary compatible with the C++ zeroipc::Set<T> for integral elements:
+header {size, capacity, elem_size, reserved = 0} and entries
+{u32 state; T value;} with no value bytes. Shares the Map engine
+(_open_address.py) and its slot-bound-to-key rules: an erased element
+keeps its slot and is revived there on re-insert; ever-new elements
+consume slots until clear().
 """
 
-from typing import Optional, TypeVar, Union, Iterator
+from typing import Optional, TypeVar, Union
+
 import numpy as np
 
 from .memory import Memory
-from .map import Map
+from . import _open_address as _oa
 
 T = TypeVar('T')
 
 
 class Set:
     """
-    Lock-free hash set in shared memory.
-
-    This implementation uses the Map data structure internally with
-    dummy values, providing a set interface for storing unique elements.
+    Lock-free hash set in shared memory, providing a set interface for
+    storing unique elements.
     """
+
+    EMPTY = _oa.EMPTY
+    OCCUPIED = _oa.OCCUPIED
+    DELETED = _oa.DELETED
+    INSERTING = _oa.INSERTING
 
     def __init__(self, memory: Memory, name: str,
                  capacity: Optional[int] = None,
@@ -35,107 +43,65 @@ class Set:
             dtype: Element data type
 
         Raises:
-            ValueError: If required parameters are missing
+            ValueError: If required parameters are missing or the stored
+                layout is invalid
             TypeError: If data type is not specified
-            RuntimeError: If set is not found or type mismatch
+            RuntimeError: If the stored element size does not match
         """
         if dtype is None:
             raise TypeError("dtype is required")
 
         self.memory = memory
         self.name = name
-        self.dtype = np.dtype(dtype)
+        self._table = _oa.OpenAddressTable(memory, name, capacity, dtype, None, "Set")
+        self.dtype = self._table.key_dtype
+        self.offset = self._table.offset
 
-        # Use Map with uint8 dummy values (we only care about keys)
-        self._map = Map[T, int](memory, name, capacity, dtype, np.uint8)
+    @property
+    def capacity(self) -> int:
+        return self._table.capacity
 
     def insert(self, element: T) -> bool:
         """
-        Insert an element into the set.
-
-        Args:
-            element: Element to insert
+        Insert an element.
 
         Returns:
-            True if insertion succeeded, False if set is full
+            True if inserted; False if already present, the set is full, or
+            a crashed peer's stuck slot blocks the probe chain.
         """
-        return self._map.insert(element, 1)  # Use dummy value 1
+        return self._table.insert(element, b'', assign=False) == _oa.INSERTED
 
-    def add(self, element: T) -> bool:
-        """
-        Add an element to the set (alias for insert).
-
-        Args:
-            element: Element to add
-
-        Returns:
-            True if insertion succeeded, False if set is full
-        """
-        return self.insert(element)
+    add = insert
 
     def contains(self, element: T) -> bool:
-        """
-        Check if element exists in set.
-
-        Args:
-            element: Element to check
-
-        Returns:
-            True if element exists
-        """
-        return self._map.find(element) is not None
+        """Check if element exists in set."""
+        return self._table.find_slot(element) is not None
 
     def erase(self, element: T) -> bool:
-        """
-        Remove an element from the set.
+        """Remove an element. True if it was present."""
+        return self._table.erase(element)
 
-        Args:
-            element: Element to remove
-
-        Returns:
-            True if element was found and removed
-        """
-        return self._map.erase(element)
-
-    def remove(self, element: T) -> bool:
-        """
-        Remove an element from the set (alias for erase).
-
-        Args:
-            element: Element to remove
-
-        Returns:
-            True if element was found and removed
-        """
-        return self.erase(element)
+    remove = erase
 
     def discard(self, element: T) -> None:
-        """
-        Remove an element from the set if present (no error if not found).
-
-        Args:
-            element: Element to remove
-        """
+        """Remove an element if present (no error if not found)."""
         self.erase(element)
 
     def size(self) -> int:
         """Get current number of elements."""
-        return self._map.size()
+        return self._table.size()
 
     def empty(self) -> bool:
         """Check if set is empty."""
-        return self._map.empty()
+        return self.size() == 0
 
     def clear(self) -> None:
         """
-        Clear all elements from the set.
+        Remove all elements and unbind every slot.
 
-        Note: This operation is not atomic and may not be suitable
-        for concurrent use.
+        Warning: not safe with concurrent operations in any process.
         """
-        # This is not efficient but provides the functionality
-        # In practice, clearing would require recreating the structure
-        raise NotImplementedError("Clear operation not supported in lock-free implementation")
+        self._table.clear()
 
     def __len__(self) -> int:
         """Get number of elements (len() support)."""

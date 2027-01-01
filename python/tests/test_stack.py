@@ -151,3 +151,15 @@ class TestStack:
             count += 1
         assert count == num_threads * items_per_thread // 2
         assert stack.empty()
+
+def test_stack_refuses_to_run_without_ffi(monkeypatch):
+    """Without real atomics a shared stack would corrupt silently; refuse."""
+    from zeroipc import _cffi
+    monkeypatch.setattr(_cffi, "AVAILABLE", False)
+    mem = Memory("/test_stack_noffi", size=64 * 1024)
+    try:
+        with pytest.raises(RuntimeError, match="libzeroipc_ffi"):
+            Stack(mem, "s", capacity=4, dtype=np.int32)
+    finally:
+        mem.close()
+        Memory.unlink("/test_stack_noffi")

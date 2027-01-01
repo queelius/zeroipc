@@ -4,50 +4,51 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"runtime"
+	"math"
 	"sync/atomic"
 	"unsafe"
 )
 
 // StackHeaderSize is the size of the stack header in bytes.
-// Layout: top(4) + capacity(4) + elem_size(4) + reserved(4) = 16 bytes
-const StackHeaderSize = 16
+// Layout: head(8) + free(8) + capacity(4) + elem_size(4) + count(4) + reserved(4)
+const StackHeaderSize = 32
 
-// align8 rounds n up to the next multiple of 8 (8-byte section alignment,
-// format v2). Atomic side-arrays start on an 8-byte boundary so their atomics
-// are always naturally aligned regardless of element size.
-func align8(n int) int { return (n + 7) &^ 7 }
+// stackNil ends a list: it is never a valid node index.
+const stackNil uint32 = 0xFFFFFFFF
 
-// Per-slot states for the 4-state CAS protocol (matching C++):
+// stackLayoutSize is the total size of a Stack:
+// [Header(32)][data: elem*capacity][pad to 8][uint32 next*capacity].
+func stackLayoutSize(capacity, elemSize int) int {
+	return StackHeaderSize + align8(capacity*elemSize) + capacity*4
+}
+
+func stackPack(tag, node uint32) uint64 { return uint64(tag)<<32 | uint64(node) }
+
+// Stack is a lock-free bounded LIFO stack in shared memory (format v3).
 //
-//	EMPTY(0) -> WRITING(1) -> READY(2) -> READING(3) -> EMPTY(0)
+// Nodes live in a fixed array and are linked by index through a parallel
+// next array. Two Treiber lists share them: head (the items, top first) and
+// free (unused nodes). Each list word packs a 32-bit tag above a 32-bit node
+// index; every successful CAS increments the tag, so a node that is popped
+// and re-pushed between a load and a CAS cannot be mistaken for an unchanged
+// list (ABA).
 //
-// Push: CAS(top), CAS(EMPTY -> WRITING), write data, store(READY)
-// Pop:  CAS(top), CAS(READY -> READING), read data, store(EMPTY)
-const (
-	slotEmpty   uint32 = 0
-	slotWriting uint32 = 1
-	slotReady   uint32 = 2
-	slotReading uint32 = 3
-)
-
-// maxSpins bounds every slot-state spin loop. A peer that crashes
-// mid-operation leaves its slot permanently claimed; an unbounded spin would
-// then hang every later operation that lands on that slot. Bailing out makes
-// Push/Pop/Top best-effort: they may fail spuriously if a peer died (or under
-// pathological contention), but they never hang. On bail-out the operation
-// undoes its top reservation when possible and returns failure.
-const maxSpins = 10000
-
-// Stack is a lock-free LIFO stack in shared memory.
+//	Push: take a node from free, write the payload, link it onto head
+//	Pop:  unlink a node from head, copy the payload, return it to free
 //
-// Binary layout (matching C++, format v2):
-//   - top: int32 (atomic, offset 0) - index of top element, -1 when empty
-//   - capacity: uint32 (offset 4)
-//   - elem_size: uint32 (offset 8)
-//   - reserved: uint32 (offset 12) - pads header to 16 bytes
-//   - data: capacity * elem_size bytes (offset 16)
-//   - state: capacity * 4 bytes (at align8(16 + elem_size*capacity)) - per-slot atomic state
+// No operation ever waits for another. A peer that dies between the two
+// steps of Push or Pop leaks that one node (and, mid-Pop, its item); the
+// stack stays consistent and usable.
+//
+// Binary layout (matching C++):
+//   - head: uint64 (atomic, offset 0) - (tag << 32) | node
+//   - free: uint64 (atomic, offset 8) - (tag << 32) | node
+//   - capacity: uint32 (offset 16)
+//   - elem_size: uint32 (offset 20)
+//   - count: int32 (atomic, offset 24)
+//   - reserved: uint32 (offset 28)
+//   - data: capacity * elem_size bytes (offset 32)
+//   - next: capacity * 4 bytes (at 32 + align8(elem_size*capacity))
 type Stack[T Numeric] struct {
 	memory   *Memory
 	name     string
@@ -61,48 +62,49 @@ func NewStack[T Numeric](memory *Memory, name string, capacity int) (*Stack[T], 
 	if len(name) >= NameSize {
 		return nil, errors.New("name too long (max 31 characters)")
 	}
-
-	if capacity <= 0 {
-		return nil, errors.New("capacity must be positive")
+	// count is an int32, and stackNil must never be a valid node index.
+	if capacity <= 0 || capacity > math.MaxInt32 {
+		return nil, errors.New("capacity must be in [1, MaxInt32]")
 	}
 
 	var zero T
 	elemSize := int(unsafe.Sizeof(zero))
 
-	// Check if already exists
 	if entry := memory.Find(name); entry != nil {
 		return nil, fmt.Errorf("stack '%s' already exists", name)
 	}
 
-	// Layout: [Header(16)][data: T*capacity][pad][state: uint32*capacity]
-	totalSize := StackHeaderSize + align8(capacity*elemSize) + capacity*4
-	offset, err := memory.Allocate(name, totalSize)
+	offset, err := memory.Allocate(name, stackLayoutSize(capacity, elemSize))
 	if err != nil {
 		return nil, fmt.Errorf("failed to allocate: %w", err)
 	}
 
 	data := memory.Data()
+	binary.LittleEndian.PutUint32(data[offset+16:], uint32(capacity))
+	binary.LittleEndian.PutUint32(data[offset+20:], uint32(elemSize))
+	binary.LittleEndian.PutUint32(data[offset+24:], 0) // count
+	binary.LittleEndian.PutUint32(data[offset+28:], 0) // reserved
 
-	// Write header (top = -1 means empty)
-	binary.LittleEndian.PutUint32(data[offset:], 0xFFFFFFFF)         // top = -1
-	binary.LittleEndian.PutUint32(data[offset+4:], uint32(capacity)) // capacity
-	binary.LittleEndian.PutUint32(data[offset+8:], uint32(elemSize)) // elem_size
-	binary.LittleEndian.PutUint32(data[offset+12:], 0)               // reserved
-
-	// Zero-initialize data, padding, and state areas (state[i] = EMPTY = 0)
-	start := offset + StackHeaderSize
-	end := start + align8(capacity*elemSize) + capacity*4
-	for i := start; i < end; i++ {
-		data[i] = 0
-	}
-
-	return &Stack[T]{
+	s := &Stack[T]{
 		memory:   memory,
 		name:     name,
 		offset:   offset,
 		capacity: uint32(capacity),
 		elemSize: uint32(elemSize),
-	}, nil
+	}
+
+	// Every node starts on the free list, in index order.
+	for i := uint32(0); i < s.capacity; i++ {
+		link := stackNil
+		if i+1 < s.capacity {
+			link = i + 1
+		}
+		atomic.StoreUint32(s.nextPtr(i), link)
+	}
+	atomic.StoreUint64(s.headPtr(), stackPack(0, stackNil))
+	atomic.StoreUint64(s.freePtr(), stackPack(0, 0))
+
+	return s, nil
 }
 
 // OpenStack opens an existing stack in shared memory.
@@ -116,14 +118,22 @@ func OpenStack[T Numeric](memory *Memory, name string) (*Stack[T], error) {
 	elemSize := int(unsafe.Sizeof(zero))
 
 	offset := int(entry.Offset)
+	if int(entry.Size) < StackHeaderSize {
+		return nil, fmt.Errorf("stack '%s' entry is smaller than its header", name)
+	}
 	data := memory.Data()
-
-	// Read header
-	capacity := binary.LittleEndian.Uint32(data[offset+4:])
-	storedElemSize := binary.LittleEndian.Uint32(data[offset+8:])
+	capacity := binary.LittleEndian.Uint32(data[offset+16:])
+	storedElemSize := binary.LittleEndian.Uint32(data[offset+20:])
 
 	if int(storedElemSize) != elemSize {
 		return nil, fmt.Errorf("element size mismatch: stored %d, expected %d", storedElemSize, elemSize)
+	}
+
+	// Every later access trusts capacity; it must describe a layout that fits
+	// inside the space the table actually reserved.
+	if capacity == 0 || capacity > math.MaxInt32 ||
+		stackLayoutSize(int(capacity), elemSize) > int(entry.Size) {
+		return nil, fmt.Errorf("stack layout (capacity %d) exceeds its table entry (%d bytes)", capacity, entry.Size)
 	}
 
 	return &Stack[T]{
@@ -135,167 +145,169 @@ func OpenStack[T Numeric](memory *Memory, name string) (*Stack[T], error) {
 	}, nil
 }
 
-// topPtr returns a pointer to the atomic top counter.
-func (s *Stack[T]) topPtr() *int32 {
-	return (*int32)(unsafe.Pointer(&s.memory.Data()[s.offset]))
+func (s *Stack[T]) headPtr() *uint64 {
+	return (*uint64)(unsafe.Pointer(&s.memory.Data()[s.offset]))
 }
 
-// slotStatePtr returns a pointer to the atomic state for slot i.
-// State array lives after the data array.
-func (s *Stack[T]) slotStatePtr(i int32) *uint32 {
-	stateOffset := s.offset + StackHeaderSize + align8(int(s.capacity)*int(s.elemSize)) + int(i)*4
-	return (*uint32)(unsafe.Pointer(&s.memory.Data()[stateOffset]))
+func (s *Stack[T]) freePtr() *uint64 {
+	return (*uint64)(unsafe.Pointer(&s.memory.Data()[s.offset+8]))
 }
 
-// Push adds an element to the top of the stack (lock-free with per-slot state).
-// Returns false if the stack is full.
-func (s *Stack[T]) Push(value T) bool {
-	topPtr := s.topPtr()
+func (s *Stack[T]) countPtr() *int32 {
+	return (*int32)(unsafe.Pointer(&s.memory.Data()[s.offset+24]))
+}
 
-	// Step 1: Reserve a slot by CAS-advancing top
-	var currentTop, newTop int32
+func (s *Stack[T]) nextPtr(node uint32) *uint32 {
+	at := s.offset + StackHeaderSize + align8(int(s.capacity)*int(s.elemSize)) + int(node)*4
+	return (*uint32)(unsafe.Pointer(&s.memory.Data()[at]))
+}
+
+func (s *Stack[T]) dataPtr(node uint32) *T {
+	at := s.offset + StackHeaderSize + int(node)*int(s.elemSize)
+	return (*T)(unsafe.Pointer(&s.memory.Data()[at]))
+}
+
+// take unlinks the first node of a list; stackNil if the list is empty.
+// Go's sync/atomic operations are sequentially consistent, which subsumes the
+// acquire/release pairing the C and C++ versions spell out.
+func (s *Stack[T]) take(list *uint64) uint32 {
 	for {
-		currentTop = atomic.LoadInt32(topPtr)
-		if currentTop >= int32(s.capacity)-1 {
-			return false // full
+		old := atomic.LoadUint64(list)
+		node := uint32(old)
+		if node == stackNil {
+			return stackNil
 		}
-		newTop = currentTop + 1
-		if atomic.CompareAndSwapInt32(topPtr, currentTop, newTop) {
-			break
+		after := atomic.LoadUint32(s.nextPtr(node))
+		if atomic.CompareAndSwapUint64(list, old, stackPack(uint32(old>>32)+1, after)) {
+			return node
 		}
 	}
+}
 
-	// Step 2: CAS the slot state EMPTY -> WRITING. Bounded spin (see
-	// maxSpins): a crashed peer can leave the slot permanently claimed.
-	statePtr := s.slotStatePtr(newTop)
-	claimed := false
-	for spins := 0; spins < maxSpins; spins++ {
-		if atomic.CompareAndSwapUint32(statePtr, slotEmpty, slotWriting) {
-			claimed = true
-			break
+// give links an owned node at the front of a list.
+func (s *Stack[T]) give(list *uint64, node uint32) {
+	for {
+		old := atomic.LoadUint64(list)
+		atomic.StoreUint32(s.nextPtr(node), uint32(old))
+		if atomic.CompareAndSwapUint64(list, old, stackPack(uint32(old>>32)+1, node)) {
+			return
 		}
-		runtime.Gosched()
 	}
-	if !claimed {
-		// Best-effort undo of the top reservation. If another push already
-		// built on top of ours, the CAS fails and the slot stays orphaned;
-		// operations landing on it also fail bounded rather than hang.
-		atomic.CompareAndSwapInt32(topPtr, newTop, currentTop)
+}
+
+// Push adds an element to the top of the stack. Returns false if full.
+func (s *Stack[T]) Push(value T) bool {
+	node := s.take(s.freePtr())
+	if node == stackNil {
 		return false
 	}
-
-	// Step 3: Write data (we have exclusive ownership)
-	dataOffset := s.offset + StackHeaderSize + int(newTop)*int(s.elemSize)
-	*(*T)(unsafe.Pointer(&s.memory.Data()[dataOffset])) = value
-
-	// Step 4: Publish: WRITING -> READY
-	atomic.StoreUint32(statePtr, slotReady)
+	// Counted before linking (and uncounted after unlinking in Pop), so
+	// count never drops below the number of linked items.
+	atomic.AddInt32(s.countPtr(), 1)
+	*s.dataPtr(node) = value
+	s.give(s.headPtr(), node)
 	return true
 }
 
-// Pop removes and returns the top element from the stack (lock-free with per-slot state).
-// Returns the value and true if successful, or zero value and false if empty.
+// Pop removes and returns the top element, or the zero value and false if
+// the stack is empty.
 func (s *Stack[T]) Pop() (T, bool) {
-	var zero T
-	topPtr := s.topPtr()
-
-	// Step 1: Reserve a slot by CAS-decrementing top
-	var currentTop, newTop int32
-	for {
-		currentTop = atomic.LoadInt32(topPtr)
-		if currentTop < 0 {
-			return zero, false // empty
-		}
-		newTop = currentTop - 1
-		if atomic.CompareAndSwapInt32(topPtr, currentTop, newTop) {
-			break
-		}
-	}
-
-	// Step 2: CAS the slot state READY -> READING. Bounded spin (see
-	// maxSpins): normally this only waits for the owning push to finish
-	// writing, but a pusher that crashed mid-write leaves the slot stuck
-	// in WRITING forever.
-	statePtr := s.slotStatePtr(currentTop)
-	claimed := false
-	for spins := 0; spins < maxSpins; spins++ {
-		if atomic.CompareAndSwapUint32(statePtr, slotReady, slotReading) {
-			claimed = true
-			break
-		}
-		runtime.Gosched()
-	}
-	if !claimed {
-		// Best-effort undo: put the item back under top so it is not
-		// silently dropped.
-		atomic.CompareAndSwapInt32(topPtr, newTop, currentTop)
+	node := s.take(s.headPtr())
+	if node == stackNil {
+		var zero T
 		return zero, false
 	}
-
-	// Step 3: Read data (we have exclusive ownership)
-	dataOffset := s.offset + StackHeaderSize + int(currentTop)*int(s.elemSize)
-	value := *(*T)(unsafe.Pointer(&s.memory.Data()[dataOffset]))
-
-	// Step 4: Release: READING -> EMPTY
-	atomic.StoreUint32(statePtr, slotEmpty)
+	value := *s.dataPtr(node)
+	atomic.AddInt32(s.countPtr(), -1)
+	s.give(s.freePtr(), node)
 	return value, true
 }
 
-// Top returns the top element without removing it.
-// Returns the value and true if successful, or zero value and false if empty.
+// Top returns the top element without removing it, or the zero value and
+// false if the stack is empty.
 //
-// Top is best-effort: it must win a CAS on the slot state to read safely, so
-// under heavy contention (or a crashed peer holding the slot) it can return
-// false even though the stack is non-empty. Do not treat false as an
-// authoritative emptiness check; use Size for that.
+// Seqlock-style: copy the head node's payload, then confirm that head (tag
+// included) did not change. An unchanged head means the node was never
+// unlinked, so nobody could have been rewriting its payload. If head moved,
+// the copy may be torn and is discarded.
 func (s *Stack[T]) Top() (T, bool) {
-	var zero T
-
-	// A peek cannot passively read the slot: between observing READY and the
-	// read, a concurrent pop could recycle the slot and a new push begin
-	// overwriting it, racing the read (TOCTOU). Claim the slot exclusively via
-	// the same state machine pop uses (READY -> READING), copy, then restore it
-	// to READY. The bounded spin preserves crash-safety.
-	for spins := 0; spins < maxSpins; spins++ {
-		currentTop := atomic.LoadInt32(s.topPtr())
-		if currentTop < 0 {
+	for {
+		seen := atomic.LoadUint64(s.headPtr())
+		node := uint32(seen)
+		if node == stackNil {
+			var zero T
 			return zero, false
 		}
-
-		statePtr := s.slotStatePtr(currentTop)
-		if atomic.CompareAndSwapUint32(statePtr, slotReady, slotReading) {
-			dataOffset := s.offset + StackHeaderSize + int(currentTop)*int(s.elemSize)
-			value := *(*T)(unsafe.Pointer(&s.memory.Data()[dataOffset]))
-			atomic.StoreUint32(statePtr, slotReady)
+		value := *s.dataPtr(node)
+		if atomic.LoadUint64(s.headPtr()) == seen {
 			return value, true
 		}
-		runtime.Gosched()
 	}
-	return zero, false
 }
 
-// Empty returns true if the stack appears empty.
+// Empty reports whether the stack has no items.
 func (s *Stack[T]) Empty() bool {
-	return atomic.LoadInt32(s.topPtr()) < 0
+	return uint32(atomic.LoadUint64(s.headPtr())) == stackNil
 }
 
-// Full returns true if the stack appears full.
+// Full reports whether every node holds an item.
 func (s *Stack[T]) Full() bool {
-	return atomic.LoadInt32(s.topPtr()) >= int32(s.capacity)-1
+	return uint32(atomic.LoadUint64(s.freePtr())) == stackNil
 }
 
-// Size returns the approximate number of elements in the stack.
+// Size returns the number of items. Exact when quiescent; under concurrency
+// it may count an item whose Push or Pop is still in flight.
 func (s *Stack[T]) Size() int {
-	top := atomic.LoadInt32(s.topPtr())
-	if top < 0 {
+	n := atomic.LoadInt32(s.countPtr())
+	if n < 0 {
 		return 0
 	}
-	return int(top) + 1
+	return int(n)
 }
 
 // Capacity returns the maximum number of elements the stack can hold.
 func (s *Stack[T]) Capacity() int {
 	return int(s.capacity)
+}
+
+// StackStats describes a stack without knowing its element type.
+type StackStats struct {
+	Capacity int
+	ElemSize int
+	Size     int
+	Empty    bool
+	Full     bool
+}
+
+// InspectStack reports a stack's header fields and occupancy, for tools that
+// do not know the element type. It applies the same layout validation as
+// OpenStack.
+func InspectStack(memory *Memory, name string) (StackStats, error) {
+	entry := memory.Find(name)
+	if entry == nil || int(entry.Size) < StackHeaderSize {
+		return StackStats{}, fmt.Errorf("stack '%s' not found", name)
+	}
+	data := memory.Data()[entry.Offset:]
+	// The element type only matters for payload access, so a byte-typed view
+	// over the stored elem_size answers every occupancy question.
+	s := &Stack[uint8]{
+		memory:   memory,
+		name:     name,
+		offset:   int(entry.Offset),
+		capacity: binary.LittleEndian.Uint32(data[16:]),
+		elemSize: binary.LittleEndian.Uint32(data[20:]),
+	}
+	if s.capacity == 0 || s.capacity > math.MaxInt32 || s.elemSize == 0 ||
+		stackLayoutSize(int(s.capacity), int(s.elemSize)) > int(entry.Size) {
+		return StackStats{}, fmt.Errorf("stack '%s' has an invalid layout", name)
+	}
+	return StackStats{
+		Capacity: s.Capacity(),
+		ElemSize: int(s.elemSize),
+		Size:     s.Size(),
+		Empty:    s.Empty(),
+		Full:     s.Full(),
+	}, nil
 }
 
 // Name returns the stack name.

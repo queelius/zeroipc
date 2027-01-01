@@ -12,8 +12,8 @@ const (
 	TableMagic uint32 = 0x5A49504D
 
 	// TableVersion is the current format version
-	// v2: 8-byte section alignment (see SPECIFICATION.md)
-	TableVersion uint32 = 2
+	// v3: Treiber Stack layout (see SPECIFICATION.md)
+	TableVersion uint32 = 3
 
 	// HeaderSize is the size of the table header in bytes
 	HeaderSize = 32
@@ -25,12 +25,17 @@ const (
 	NameSize = 32
 )
 
+// align8 rounds n up to the next multiple of 8. Every structure places its
+// sections (header, data, atomic side-array) on 8-byte boundaries so element
+// and atomic accesses are naturally aligned regardless of element size.
+func align8(n int) int { return (n + 7) &^ 7 }
+
 // Header is the table header stored at the beginning of shared memory.
 // Binary layout (32 bytes):
 //   - magic: uint32 (offset 0)
 //   - version: uint32 (offset 4)
 //   - entry_count: uint32 (offset 8)
-//   - reserved: uint32 (offset 12)
+//   - max_entries: uint32 (offset 12)
 //   - memory_size: uint64 (offset 16)
 //   - next_offset: uint64 (offset 24)
 type Header struct {
@@ -81,11 +86,21 @@ func NewTable(data []byte, maxEntries int, memorySize int, create bool) *Table {
 
 	if create {
 		t.initialize()
-	} else {
-		t.validate()
+	} else if err := t.validate(); err != nil {
+		panic(err.Error())
 	}
 
 	return t
+}
+
+// openTable validates an existing table, returning an error instead of
+// panicking on a segment that is not a valid ZeroIPC table.
+func openTable(data []byte, maxEntries int, memorySize int) (*Table, error) {
+	t := &Table{data: data, maxEntries: maxEntries, memorySize: memorySize}
+	if err := t.validate(); err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 func (t *Table) initialize() {
@@ -107,23 +122,39 @@ func (t *Table) initialize() {
 	}
 }
 
-func (t *Table) validate() {
+func (t *Table) validate() error {
+	if len(t.data) < HeaderSize {
+		return fmt.Errorf("segment too small for a table header: %d bytes", len(t.data))
+	}
 	h := t.Header()
 
 	if h.Magic != TableMagic {
-		panic(fmt.Sprintf("invalid table magic: 0x%08X (expected 0x%08X)", h.Magic, TableMagic))
+		return fmt.Errorf("invalid table magic: 0x%08X (expected 0x%08X)", h.Magic, TableMagic)
 	}
 
 	if h.Version != TableVersion {
-		panic(fmt.Sprintf("incompatible table version: %d (expected %d)", h.Version, TableVersion))
+		return fmt.Errorf("incompatible table version: %d (expected %d)", h.Version, TableVersion)
+	}
+
+	// The creator fixed the table capacity; the caller's maxEntries is only
+	// a default for creation. Trusting a larger caller value would let Add
+	// write entries past the table into structure data.
+	// (Spec: a stored 0 means "implementation default".)
+	if h.MaxEntries != 0 {
+		t.maxEntries = int(h.MaxEntries)
 	}
 
 	if int(h.EntryCount) > t.maxEntries {
-		panic(fmt.Sprintf("table corruption: entry count %d exceeds maximum %d", h.EntryCount, t.maxEntries))
+		return fmt.Errorf("table corruption: entry count %d exceeds maximum %d", h.EntryCount, t.maxEntries)
 	}
 
-	// Use stored memory size
+	// t.memorySize is the size actually mapped. A header claiming more would
+	// let Allocate hand out offsets past the end of the mapping.
+	if h.MemorySize > uint64(len(t.data)) || uint64(CalculateTableSize(t.maxEntries)) > h.MemorySize {
+		return fmt.Errorf("table corruption: sizes exceed the mapped segment (%d bytes)", len(t.data))
+	}
 	t.memorySize = int(h.MemorySize)
+	return nil
 }
 
 // Header returns a copy of the table header.

@@ -600,3 +600,37 @@ func TestOnceConcurrent(t *testing.T) {
 		t.Error("Once should be called after concurrent Do()")
 	}
 }
+
+func TestInspectStack(t *testing.T) {
+	name := "/test_go_inspect_stack"
+	mem, err := NewMemory(name, 1024*1024, 64)
+	if err != nil {
+		t.Fatalf("NewMemory failed: %v", err)
+	}
+	defer func() {
+		mem.Close()
+		mem.Unlink()
+	}()
+
+	s, err := NewStack[float64](mem, "s", 3)
+	if err != nil {
+		t.Fatalf("NewStack failed: %v", err)
+	}
+	s.Push(1)
+	s.Push(2)
+	st, err := InspectStack(mem, "s")
+	if err != nil {
+		t.Fatalf("InspectStack failed: %v", err)
+	}
+	want := StackStats{Capacity: 3, ElemSize: 8, Size: 2, Empty: false, Full: false}
+	if st != want {
+		t.Errorf("InspectStack = %+v, want %+v", st, want)
+	}
+	s.Push(3)
+	if st, _ := InspectStack(mem, "s"); !st.Full || st.Size != 3 {
+		t.Errorf("InspectStack on a full stack = %+v", st)
+	}
+	if _, err := InspectStack(mem, "missing"); err == nil {
+		t.Error("InspectStack found a missing stack")
+	}
+}

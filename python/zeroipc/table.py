@@ -7,7 +7,7 @@ from typing import Optional, NamedTuple
 
 # Constants matching C++ implementation
 TABLE_MAGIC = 0x5A49504D  # 'ZIPM'
-TABLE_VERSION = 2  # v2: 8-byte section alignment (see SPECIFICATION.md)
+TABLE_VERSION = 3  # v3: Treiber Stack layout (see SPECIFICATION.md)
 
 
 class TableEntry(NamedTuple):
@@ -70,7 +70,7 @@ class Table:
     
     def _validate(self):
         """Validate an existing table"""
-        magic, version, entry_count, reserved, memory_size, next_offset = struct.unpack_from(
+        magic, version, entry_count, stored_max, memory_size, next_offset = struct.unpack_from(
             self.HEADER_FORMAT, self.buffer, 0
         )
 
@@ -80,10 +80,21 @@ class Table:
         if version != TABLE_VERSION:
             raise ValueError(f"Incompatible table version: {version}")
 
+        # The creator fixed the table capacity; the caller's max_entries is
+        # only a default for creation. Trusting a larger caller value would
+        # let add() write entries past the table into structure data.
+        # (Spec: a stored 0 means "implementation default".)
+        if stored_max != 0:
+            self.max_entries = stored_max
+
         if entry_count > self.max_entries:
             raise ValueError(f"Table corruption: entry count {entry_count} > max {self.max_entries}")
 
-        # Use the stored memory size when opening existing table
+        # A header claiming more than is mapped would let allocate() hand out
+        # offsets past the end of the mapping.
+        if memory_size > len(self.buffer) or self.calculate_size(self.max_entries) > memory_size:
+            raise ValueError("Table corruption: sizes exceed the mapped segment")
+
         self.memory_size = memory_size
     
     def find(self, name: str) -> Optional[TableEntry]:

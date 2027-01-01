@@ -1,13 +1,13 @@
-"""Format v2 layout regression tests.
+"""Section layout regression tests.
 
-The queue's sequence array and the stack's slot-state array must start at
-header(16) + align8(elem_size * capacity). These tests recompute that offset
-from the spec formula and verify, via raw reads of the shared-memory buffer
-at the computed address, that the implementation actually placed the side
-arrays there.
+The queue's sequence array must start at header(16) + align8(elem_size *
+capacity), the stack's link array at header(32) + align8(elem_size *
+capacity). These tests recompute those offsets from the spec formula and
+verify, via raw reads of the shared-memory buffer at the computed address,
+that the implementation actually placed the side arrays there.
 
-When the C FFI backend is loaded, Stack.push/pop delegate to c/src/ffi.c, so
-the stack test also pins ffi.c's copy of the layout to the same formula.
+Stack.push/pop run in c/src/stack_algo.h through the FFI, so the stack test
+also pins the C copy of the layout to the same formula.
 """
 
 import os
@@ -19,8 +19,8 @@ import pytest
 from zeroipc import Memory, Queue, Stack
 
 HEADER_SIZE = 16
-SLOT_EMPTY = 0
-SLOT_READY = 2
+STACK_HEADER_SIZE = 32
+NIL = 0xFFFFFFFF
 
 
 def spec_align8(n: int) -> int:
@@ -58,14 +58,16 @@ def test_queue_side_array_at_8_byte_boundary(mem, dtype):
     entry = mem.table.find(name)
     assert entry is not None
 
-    side_off = HEADER_SIZE + spec_align8(elem_size * actual_cap)
-    assert entry.size == side_off + actual_cap * 4
+    slots_off = HEADER_SIZE + spec_align8(elem_size * actual_cap)
+    nodes_off = slots_off + actual_cap * 8
+    assert entry.size == nodes_off + actual_cap * 8
 
-    # Vyukov invariant: seq[i] == i after creation. Finding those values at
-    # the spec-computed offset proves placement.
-    for i in range(actual_cap):
-        seq = struct.unpack_from("<I", mem.data, entry.offset + side_off + i * 4)[0]
-        assert seq == i, f"seq[{i}] not at spec offset for elem_size {elem_size}"
+    # Fresh: slot i waits for turn i and holds no node; every node is free.
+    def words(off):
+        return struct.unpack_from(f"<{actual_cap}Q", mem.data, entry.offset + off)
+
+    assert words(slots_off) == tuple(i << 32 | NIL for i in range(actual_cap))
+    assert words(nodes_off) == (0,) * actual_cap
 
 
 @pytest.mark.parametrize(
@@ -82,19 +84,30 @@ def test_stack_side_array_at_8_byte_boundary(mem, dtype):
     entry = mem.table.find(name)
     assert entry is not None
 
-    side_off = HEADER_SIZE + spec_align8(elem_size * capacity)
+    side_off = STACK_HEADER_SIZE + spec_align8(elem_size * capacity)
     assert entry.size == side_off + capacity * 4
 
-    # Push two, then read the slot states at the spec-computed offset.
-    assert stack.push(1)
-    assert stack.push(2)
-
-    def state_at(i):
+    def link_at(i):
         return struct.unpack_from("<I", mem.data, entry.offset + side_off + i * 4)[0]
 
-    assert state_at(0) == SLOT_READY
-    assert state_at(1) == SLOT_READY
-    assert state_at(2) == SLOT_EMPTY
+    def index_at(off):  # low half of a list word
+        return struct.unpack_from("<I", mem.data, entry.offset + off)[0]
 
-    assert stack.pop() is not None
-    assert state_at(1) == SLOT_EMPTY, "popped slot not recycled at spec offset"
+    # Fresh: every node on the free list in index order, head empty.
+    assert [link_at(i) for i in range(capacity)] == [1, 2, 3, 4, NIL]
+    assert (index_at(0), index_at(8)) == (NIL, 0)
+
+    # Push two: nodes 0 then 1 leave the free list; head is 1 -> 0.
+    assert stack.push(1)
+    assert stack.push(2)
+    assert (index_at(0), index_at(8)) == (1, 2)
+    assert (link_at(1), link_at(0)) == (0, NIL)
+    payload = np.frombuffer(mem.data, dtype=dtype, count=2,
+                            offset=entry.offset + STACK_HEADER_SIZE)
+    assert list(payload) == [1, 2]
+    del payload  # release the buffer export before the mmap closes
+
+    # Pop returns node 1 to the front of the free list: free is 1 -> 2.
+    assert stack.pop() == 2
+    assert index_at(8) == 1
+    assert link_at(1) == 2

@@ -45,7 +45,7 @@ def test_queue_basic_correctness():
     assert val == 42
     assert q.empty()
     
-    # Test fill to capacity (Vyukov uses all N slots; requested 100 rounds
+    # Test fill to capacity (the queue uses all N slots; requested 100 rounds
     # up to 128 for wrap-safety)
     cap = q.capacity
     for i in range(cap):
@@ -417,12 +417,12 @@ def test_edge_cases():
     """Test edge cases and error conditions."""
     print("Testing edge cases...")
     
-    # Test minimum size queue (Vyukov uses all N slots)
+    # Test minimum size queue (all N slots are used)
     mem = Memory("/test_edge_min", size=1 * 1024 * 1024)
     q = Queue(mem, "min_queue", capacity=2, dtype=np.int32)
 
     assert q.push(1)
-    assert q.push(2)  # Vyukov uses all 2 slots
+    assert q.push(2)
     assert not q.push(3)  # Now full
     assert q.pop() == 1
     assert q.pop() == 2

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <optional>
 #include <chrono>
+#include <thread>
 
 namespace zeroipc {
 
@@ -132,7 +133,7 @@ public:
         header_->recv_seq.store(0, std::memory_order_relaxed);
         
         if (capacity > 0) {
-            // Buffered channel uses queue (Vyukov queue uses all N slots)
+            // Buffered channel uses queue (which uses all N slots)
             buffer_ = std::make_unique<Queue<T>>(memory,
                 std::string(name) + "_buffer", capacity);
         } else {

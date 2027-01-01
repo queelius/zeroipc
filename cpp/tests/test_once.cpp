@@ -146,11 +146,16 @@ TEST_F(OnceTest, ExceptionSafety) {
         });
     }, std::runtime_error);
 
-    // Once is still marked as called (call_once semantics)
-    EXPECT_TRUE(once.already_called());
+    // A throwing call is not a completed one: the flag returns to PENDING
+    // (std::call_once semantics; spec: DONE means "completed successfully").
+    EXPECT_FALSE(once.already_called());
 
-    // Subsequent calls don't execute
+    // The next call retries, and its success consumes the flag.
     int counter = 0;
     once.call([&]() { counter++; });
-    EXPECT_EQ(counter, 0);
+    EXPECT_EQ(counter, 1);
+    EXPECT_TRUE(once.already_called());
+
+    once.call([&]() { counter++; });
+    EXPECT_EQ(counter, 1);
 }

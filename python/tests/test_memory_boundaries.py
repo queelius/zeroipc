@@ -66,10 +66,9 @@ class TestMemoryBoundaries:
             ('data', 'u1', 1024)  # 1KB per element
         ])
 
-        # Calculate maximum capacity accounting for Vyukov per-slot sequence array
-        # Layout: [header:16 bytes][data: elem_size * cap][seq: 4 * cap]
+        # Layout: [header:16 bytes][data: elem_size * cap][slot, node: 16 * cap]
         overhead = 4096  # Table + header overhead
-        bytes_per_slot = dtype.itemsize + 4  # data + uint32 sequence number
+        bytes_per_slot = dtype.itemsize + 16
         max_capacity = (mem_size - overhead) // bytes_per_slot
 
         # Create queue with the largest power-of-two capacity that fits

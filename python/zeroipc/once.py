@@ -116,32 +116,28 @@ class Once:
             >>> init = Once(mem, "setup")
             >>> init.call(lambda: print("Initialized once!"))
         """
-        # Fast path: already done
-        if self._load_state() == self.STATE_DONE:
-            return
-
-        # Try to atomically transition from PENDING to EXECUTING
-        if self._compare_exchange(self.STATE_PENDING, self.STATE_EXECUTING):
-            # We won the race - execute the function
-            try:
-                func()
-            except Exception:
-                # Even if func throws, mark as done (std::call_once semantics)
+        backoff = 0.0001  # 0.1ms
+        max_backoff = 0.001  # 1ms
+        while True:
+            state = self._load_state()
+            if state == self.STATE_DONE:
+                return
+            if (state == self.STATE_PENDING
+                    and self._compare_exchange(self.STATE_PENDING, self.STATE_EXECUTING)):
+                try:
+                    func()
+                except BaseException:
+                    # Not completed: hand the flag back so the next caller
+                    # retries (std::call_once semantics).
+                    self._store_state(self.STATE_PENDING)
+                    raise
                 self._store_state(self.STATE_DONE)
-                raise
-
-            # Transition from EXECUTING to DONE
-            self._store_state(self.STATE_DONE)
-        else:
-            # Someone else is executing or already done
-            # Spin-wait while state is EXECUTING
-            backoff = 0.0001  # 0.1ms
-            max_backoff = 0.001  # 1ms
-
-            while self._load_state() == self.STATE_EXECUTING:
-                time.sleep(backoff)
-                if backoff < max_backoff:
-                    backoff *= 2
+                return
+            # Another caller is executing. Wait for it to finish, then
+            # re-examine: DONE returns, PENDING (it raised) competes again.
+            time.sleep(backoff)
+            if backoff < max_backoff:
+                backoff *= 2
 
     @property
     def is_called(self) -> bool:

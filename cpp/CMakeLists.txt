@@ -109,6 +109,12 @@ target_link_libraries(test_crash_safety gtest_main Threads::Threads rt)
 add_executable(test_new_structures tests/test_new_structures.cpp)
 target_link_libraries(test_new_structures gtest_main Threads::Threads rt)
 
+add_executable(test_map tests/test_map.cpp)
+target_link_libraries(test_map gtest_main Threads::Threads rt)
+
+add_executable(test_set tests/test_set.cpp)
+target_link_libraries(test_set gtest_main Threads::Threads rt)
+
 add_executable(test_codata tests/test_codata.cpp)
 target_link_libraries(test_codata gtest_main Threads::Threads rt)
 
@@ -183,6 +189,16 @@ set_tests_properties(new_structures_test PROPERTIES
     TIMEOUT 10)
 
 # MEDIUM tests: <5s, multi-threaded with minimal delays
+add_test(NAME map_test COMMAND test_map)
+set_tests_properties(map_test PROPERTIES
+    LABELS "medium;unit;lockfree"
+    TIMEOUT 30)
+
+add_test(NAME set_test COMMAND test_set)
+set_tests_properties(set_test PROPERTIES
+    LABELS "medium;unit;lockfree"
+    TIMEOUT 30)
+
 add_test(NAME lockfree_comprehensive_test COMMAND test_lockfree_comprehensive)
 set_tests_properties(lockfree_comprehensive_test PROPERTIES
     LABELS "medium;integration;lockfree"

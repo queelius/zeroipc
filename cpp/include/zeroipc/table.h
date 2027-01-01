@@ -8,7 +8,7 @@
 namespace zeroipc {
 
 constexpr uint32_t TABLE_MAGIC = 0x5A49504D; // 'ZIPM'
-constexpr uint32_t TABLE_VERSION = 2;  // v2: 8-byte section alignment (see SPECIFICATION.md)
+constexpr uint32_t TABLE_VERSION = 3;  // v3: Treiber Stack layout (see SPECIFICATION.md)
 
 /**
  * Round n up to the next multiple of a (a must be a power of two).
@@ -192,11 +192,24 @@ private:
             throw std::runtime_error("Incompatible table version");
         }
         
+        // The creator fixed the table capacity; the caller's max_entries is
+        // only a default for creation. Trusting a larger caller value would
+        // let add() write entries past the table into structure data.
+        // (Spec: a stored 0 means "implementation default".)
+        if (header->max_entries != 0) {
+            max_entries_ = header->max_entries;
+        }
+
         if (header->entry_count > max_entries_) {
             throw std::runtime_error("Table corruption: entry count exceeds maximum");
         }
-        
-        // Use the stored memory size when opening existing table
+
+        // memory_size_ is the size actually mapped. A header claiming more
+        // would let allocate() hand out offsets past the end of the mapping.
+        if (header->memory_size > memory_size_ ||
+            calculate_size(max_entries_) > header->memory_size) {
+            throw std::runtime_error("Table corruption: sizes exceed the mapped segment");
+        }
         memory_size_ = header->memory_size;
     }
     

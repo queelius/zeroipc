@@ -224,7 +224,9 @@ class TestOnceEdgeCases:
     """Edge case tests for Once."""
 
     def test_exception_during_call(self):
-        """Test that exception during call marks as done (std::call_once semantics)."""
+        """A raising call is not a completed one: the flag returns to PENDING and
+        the next call retries (std::call_once semantics; spec: DONE means
+        "completed successfully")."""
         shm_name = f"/test_once_exception_{os.getpid()}"
 
         try:
@@ -241,18 +243,19 @@ class TestOnceEdgeCases:
             with pytest.raises(ValueError):
                 once.call(failing_func)
 
-            # Once flag should be marked as done even after exception
-            # (matches std::call_once semantics - the once is consumed)
-            assert once.is_called
+            assert not once.is_called
             assert counter[0] == 1
 
-            # Subsequent calls should NOT execute (already done)
+            # The next call retries; its success consumes the flag
             def succeeding_func():
                 counter[0] += 10
 
             once.call(succeeding_func)
             assert once.is_called
-            assert counter[0] == 1  # Still 1, second func was not called
+            assert counter[0] == 11
+
+            once.call(succeeding_func)
+            assert counter[0] == 11
 
         finally:
             Memory.unlink(shm_name)

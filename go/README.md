@@ -87,7 +87,7 @@ val := arr.Get(0)
 ```
 
 ### Queue[T]
-Lock-free MPMC circular buffer.
+Lock-free MPMC queue. A process that is killed or paused at any point stops nobody else.
 
 ```go
 q, _ := zeroipc.NewQueue[int32](mem, "events", 1000)
@@ -193,10 +193,9 @@ The Go implementation is binary-compatible with C++ and Python. All use the same
 - **Table Entry**: 48 bytes (name[32], offset, size)
 - **Array Header**: 8 bytes (capacity)
 - **Queue Header**: 16 bytes (head, tail, capacity, elem_size)
-- **Stack Header**: 16 bytes (top, capacity, elem_size, reserved)
+- **Stack Header**: 32 bytes (head, free, capacity, elem_size, count, reserved)
 
-Format v2: side arrays (the queue's sequence array, the stack's slot-state
-array) start at `align8(header_size + elem_size * capacity)`. See
+Format v3: side arrays (the queue's slots and nodes, the stack's links) start at `align8(header_size + elem_size * capacity)`. See
 [SPECIFICATION.md](../SPECIFICATION.md) for the authoritative layout.
 
 ## Running Tests

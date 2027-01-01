@@ -25,6 +25,9 @@ import (
 )
 
 // Memory wraps a POSIX shared memory segment and its metadata table.
+//
+// Do not close its file descriptors yourself. One of them carries the lock
+// that shows other processes that this one is still there (see peer).
 type Memory struct {
 	name       string
 	size       int
@@ -33,6 +36,7 @@ type Memory struct {
 	data       []byte
 	table      *Table
 	owner      bool
+	peer       peer
 }
 
 // unsupportedOSError reports that POSIX shared memory is unavailable on the

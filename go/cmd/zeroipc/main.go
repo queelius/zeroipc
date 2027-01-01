@@ -495,36 +495,17 @@ func cmdQueue(args []string) error {
 	}
 	defer mem.Close()
 
-	entry := mem.Find(queueName)
-	if entry == nil {
-		return fmt.Errorf("queue '%s' not found", queueName)
-	}
-
-	// Read queue header
-	offset := int(entry.Offset)
-	data := mem.Data()
-	head := binary.LittleEndian.Uint32(data[offset:])
-	tail := binary.LittleEndian.Uint32(data[offset+4:])
-	capacity := binary.LittleEndian.Uint32(data[offset+8:])
-	elemSize := binary.LittleEndian.Uint32(data[offset+12:])
-
-	// Calculate size
-	var size uint32
-	if tail >= head {
-		size = tail - head
-	} else {
-		size = capacity - head + tail
+	st, err := zeroipc.InspectQueue(mem, queueName)
+	if err != nil {
+		return err
 	}
 
 	fmt.Printf("Queue: %s\n", queueName)
-	fmt.Printf("  Offset:    %d\n", entry.Offset)
-	fmt.Printf("  Head:      %d\n", head)
-	fmt.Printf("  Tail:      %d\n", tail)
-	fmt.Printf("  Capacity:  %d\n", capacity)
-	fmt.Printf("  Elem Size: %d bytes\n", elemSize)
-	fmt.Printf("  Size:      %d elements\n", size)
-	fmt.Printf("  Empty:     %v\n", head == tail)
-	fmt.Printf("  Full:      %v\n", (tail+1)%capacity == head)
+	fmt.Printf("  Capacity:  %d\n", st.Capacity)
+	fmt.Printf("  Elem Size: %d bytes\n", st.ElemSize)
+	fmt.Printf("  Size:      %d elements\n", st.Size)
+	fmt.Printf("  Empty:     %v\n", st.Empty)
+	fmt.Printf("  Full:      %v\n", st.Full)
 
 	return nil
 }

@@ -1,6 +1,6 @@
 package zeroipc
 
-// Section layout regression: the queue's sequence array must start at
+// Section layout regression: the queue's slots must start at
 // header(16) + align8(elem_size * capacity), the stack's link array at
 // header(32) + align8(elem_size * capacity).
 // These tests recompute that offset from the spec formula and verify, via
@@ -41,20 +41,21 @@ func checkQueueLayout[T Numeric](t *testing.T, mem *Memory, name string, capacit
 
 	var zero T
 	elemSize := int(unsafe.Sizeof(zero))
-	sideOff := QueueHeaderSize + specAlign8(elemSize*actualCap)
+	slotsOff := 16 + specAlign8(elemSize*actualCap)
+	nodesOff := slotsOff + 8*actualCap
 
-	if got, want := int(entry.Size), sideOff+actualCap*4; got != want {
+	if got, want := int(entry.Size), nodesOff+8*actualCap; got != want {
 		t.Errorf("elem_size %d: table entry size = %d, want %d", elemSize, got, want)
 	}
 
-	// Vyukov invariant: seq[i] == i after creation. Finding those values at
-	// the spec-computed offset proves placement.
-	data := mem.Data()
+	// Fresh: slot i waits for turn i and holds no node; every node is free.
+	data := mem.Data()[entry.Offset:]
 	for i := 0; i < actualCap; i++ {
-		seq := binary.LittleEndian.Uint32(data[int(entry.Offset)+sideOff+i*4:])
-		if seq != uint32(i) {
-			t.Errorf("elem_size %d: seq[%d] = %d at spec offset, want %d",
-				elemSize, i, seq, i)
+		slot := binary.LittleEndian.Uint64(data[slotsOff+i*8:])
+		node := binary.LittleEndian.Uint64(data[nodesOff+i*8:])
+		if slot != uint64(i)<<32|0xFFFFFFFF || node != 0 {
+			t.Errorf("elem_size %d: slot %d = %#x, node = %#x at spec offsets",
+				elemSize, i, slot, node)
 		}
 	}
 }

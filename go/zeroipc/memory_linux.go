@@ -63,6 +63,7 @@ func (m *Memory) create() error {
 	// omitted for performance. If portability to non-Linux is needed, add
 	// copy(data, make([]byte, len(data))) here.
 
+	m.peer.join(fd)
 	return nil
 }
 
@@ -92,6 +93,7 @@ func (m *Memory) open() error {
 	}
 	m.data = data
 
+	m.peer.join(fd)
 	return nil
 }
 
@@ -108,6 +110,7 @@ func (m *Memory) Close() error {
 	}
 
 	if m.fd >= 0 {
+		m.peer.leave()
 		if err := unix.Close(m.fd); err != nil {
 			errs = append(errs, fmt.Errorf("close: %w", err))
 		}

@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <errno.h>
 #include <unistd.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -404,7 +405,7 @@ void test_stack_mpmc() {
     printf("  ✓ Stack MPMC operations passed\n");
 }
 
-/* Section layout regression: the queue's sequence array must start at
+/* Section layout regression: the queue's slots must start at
  * header(16) + align8(elem_size * capacity), the stack's link array at
  * header(32) + align8(elem_size * capacity).
  * Recompute that offset from the spec formula and verify, via raw memory
@@ -426,17 +427,42 @@ static void check_queue_layout(zeroipc_memory_t* mem, const char* name,
     size_t offset = 0, size = 0;
     assert(zeroipc_table_find(mem, name, &offset, &size) == ZEROIPC_OK);
 
-    size_t side_off = 16 + TEST_ALIGN8(elem_size * actual_cap);
-    assert(size == side_off + actual_cap * 4);
+    size_t slots_off = 16 + TEST_ALIGN8(elem_size * actual_cap);
+    size_t nodes_off = slots_off + actual_cap * 8;
+    assert(size == nodes_off + actual_cap * 8);
 
-    /* Vyukov invariant: seq[i] == i after creation. Finding those values at
-     * the spec-computed offset proves placement. */
-    char* base = (char*)zeroipc_memory_base(mem);
+    /* Fresh: slot i waits for turn i and holds no node; every node is free. */
+    char* base = (char*)zeroipc_memory_base(mem) + offset;
+    uint64_t word;
     for (size_t i = 0; i < actual_cap; ++i) {
-        uint32_t seq;
-        memcpy(&seq, base + offset + side_off + i * 4, 4);
-        assert(seq == (uint32_t)i);
+        memcpy(&word, base + slots_off + i * 8, 8);
+        assert(word == ((uint64_t)i << 32 | 0xFFFFFFFFu));
+        memcpy(&word, base + nodes_off + i * 8, 8);
+        assert(word == 0);
     }
+
+    /* Push two: nodes 0 and 1, queued at turns 0 and 1 by the same peer. */
+    char buf[8] = {1};
+    assert(zeroipc_queue_push(q, buf) == ZEROIPC_OK);
+    buf[0] = 2;
+    assert(zeroipc_queue_push(q, buf) == ZEROIPC_OK);
+    uint32_t peer = 0;
+    for (size_t i = 0; i < 2; ++i) {
+        memcpy(&word, base + slots_off + i * 8, 8);
+        assert(word == ((uint64_t)(i + 1) << 32 | i));
+        memcpy(&word, base + nodes_off + i * 8, 8);
+        assert(word >> 32 == i && (uint32_t)word >> 30 == 2);
+        if (i == 0) peer = (uint32_t)word & 0x3FFFFFFFu;
+        assert(peer != 0 && ((uint32_t)word & 0x3FFFFFFFu) == peer);
+        assert(base[16 + i * elem_size] == (char)(i + 1));
+    }
+
+    /* Pop: the slot waits for its next turn, and the node is free again. */
+    assert(zeroipc_queue_pop(q, buf) == ZEROIPC_OK && buf[0] == 1);
+    memcpy(&word, base + slots_off, 8);
+    assert(word == ((uint64_t)actual_cap << 32 | 0xFFFFFFFFu));
+    memcpy(&word, base + nodes_off, 8);
+    assert(word == 0);
 
     zeroipc_queue_close(q);
 }
@@ -508,14 +534,13 @@ void test_section_alignment() {
     printf("  ✓ Section alignment layout passed\n");
 }
 
-/* Regression for counter wraparound. head/tail increase monotonically and
- * wrap at 2^32; with a power-of-two capacity the slot mapping
- * counter % capacity is continuous across the wrap. At 2^31 the counters
- * change sign as int32, so the seq/counter difference must be computed in
- * unsigned arithmetic and then reinterpreted (an int32 subtraction there is
- * signed overflow). Seed the counters at T0 (with matching per-slot sequence
- * numbers, seq[pos % cap] = pos) and step them across the boundary, probing
- * empty and full at every position, then stream whole generations. */
+/* Regression for turn wraparound. head/tail increase monotonically and wrap
+ * at 2^32; with a power-of-two capacity the slot mapping turn % capacity is
+ * continuous across the wrap. At 2^31 the turns change sign as int32, so their
+ * difference must be computed in unsigned arithmetic and then reinterpreted
+ * (an int32 subtraction there is signed overflow). Seed the counters at T0
+ * (with matching slots) and step them across the boundary, probing empty and
+ * full at every position, then stream whole generations. */
 static void queue_stream_across(const char* shm, uint32_t T0) {
     zeroipc_memory_t* mem = zeroipc_memory_create(shm, 1024*1024, 64);
     assert(mem != NULL);
@@ -530,14 +555,14 @@ static void queue_stream_across(const char* shm, uint32_t T0) {
     char* base = (char*)zeroipc_memory_base(mem) + offset;
     _Atomic uint32_t* head = (_Atomic uint32_t*)base;
     _Atomic uint32_t* tail = (_Atomic uint32_t*)(base + 4);
-    _Atomic uint32_t* seq =
-        (_Atomic uint32_t*)(base + 16 + TEST_ALIGN8(sizeof(uint32_t) * CAP));
+    _Atomic uint64_t* slot =
+        (_Atomic uint64_t*)(base + 16 + TEST_ALIGN8(sizeof(uint32_t) * CAP));
 
     atomic_store(head, T0);
     atomic_store(tail, T0);
     for (uint32_t k = 0; k < CAP; ++k) {
-        uint32_t pos = T0 + k;
-        atomic_store(&seq[pos % CAP], pos);
+        uint32_t turn = T0 + k;
+        atomic_store(&slot[turn % CAP], (uint64_t)turn << 32 | 0xFFFFFFFFu);
     }
 
     uint32_t next_in = 0, next_out = 0, v = 0, junk = 0xDEADu;
@@ -658,6 +683,56 @@ void test_crashed_peer() {
     printf("  ✓ Crash-safety passed\n");
 }
 
+/* A queue of one. Its slot is empty and full at numbers that differ by one,
+ * which the old layout could not tell apart: it took a second message and then
+ * hung in pop. */
+void test_queue_capacity_one() {
+    printf("Testing a queue of capacity one...\n");
+
+    zeroipc_memory_t* mem = zeroipc_memory_create("/test_qs_one", 64*1024, 64);
+    assert(mem != NULL);
+    zeroipc_queue_t* q = zeroipc_queue_create(mem, "q", sizeof(int), 1);
+    assert(q != NULL);
+    for (int i = 0; i < 5; ++i) {
+        int extra = -1, out = -1;
+        assert(zeroipc_queue_empty(q));
+        assert(zeroipc_queue_push(q, &i) == ZEROIPC_OK);
+        assert(zeroipc_queue_full(q) && zeroipc_queue_size(q) == 1);
+        assert(zeroipc_queue_push(q, &extra) == ZEROIPC_ERROR_SIZE);
+        assert(zeroipc_queue_pop(q, &out) == ZEROIPC_OK && out == i);
+        assert(zeroipc_queue_pop(q, &out) == ZEROIPC_ERROR_NOT_FOUND);
+    }
+    zeroipc_queue_close(q);
+    zeroipc_memory_close(mem);
+    zeroipc_memory_unlink("/test_qs_one");
+
+    printf("  ✓ Capacity one passed\n");
+}
+
+/* A program built for another format must be kept out, and must not have its
+ * segment taken over by a create in this one. */
+void test_other_formats() {
+    printf("Testing segments of other formats...\n");
+
+    zeroipc_memory_t* mem = zeroipc_memory_create("/test_qs_format", 64*1024, 64);
+    assert(mem != NULL);
+    uint32_t* version = (uint32_t*)zeroipc_memory_base(mem) + 1;
+    const uint32_t current = *version;
+    const uint32_t others[] = {1, 2, current + 1};
+    for (size_t i = 0; i < 3; ++i) {
+        *version = others[i];
+        assert(zeroipc_memory_open("/test_qs_format") == NULL);
+        errno = 0;
+        assert(zeroipc_memory_create("/test_qs_format", 64*1024, 64) == NULL);
+        assert(errno == EEXIST);
+        assert(*version == others[i]);
+    }
+    zeroipc_memory_close(mem);
+    zeroipc_memory_unlink("/test_qs_format");
+
+    printf("  ✓ Other formats refused\n");
+}
+
 /* Open paths must reject shared-memory metadata that cannot describe a
  * valid layout (uninitialised or corrupt headers): every later access trusts
  * it, so accepting it means reads and writes outside the mapping. */
@@ -707,6 +782,8 @@ int main() {
     test_stack_basic();
     test_section_alignment();
     test_queue_wraparound();
+    test_queue_capacity_one();
+    test_other_formats();
     test_open_validation();
     test_crashed_peer();
     test_queue_concurrent();

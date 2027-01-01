@@ -9,9 +9,10 @@
  */
 
 #include "zeroipc_ffi.h"
+#include "peer.h"
+#include "queue_algo.h"
 #include "stack_algo.h"
-#include <stdatomic.h>
-#include <string.h>
+#include <stdlib.h>
 
 /* Return codes */
 #define FFI_OK       0
@@ -20,136 +21,62 @@
 #define FFI_MISMATCH -2
 #define FFI_INVALID  -3
 
-/* Round n up to the next multiple of 8 (8-byte section alignment).
- * The atomic side-arrays (queue sequence, stack links) are placed on 8-byte
- * boundaries so their atomics are always naturally aligned. */
-#define ZIPC_ALIGN8(n) (((n) + 7u) & ~(size_t)7u)
-
 /* ============================================================================
- * Queue layout (Vyukov bounded MPMC), format v2
- * Header: [head:u32][tail:u32][capacity:u32][elem_size:u32] = 16 bytes
- * Data:   capacity * elem_size bytes
- * Pad:    to next 8-byte boundary
- * Seqs:   capacity * 4 bytes (per-slot sequence numbers, 8-aligned)
+ * Peers (peer.h): one per open Memory
  * ============================================================================ */
 
-typedef struct {
-    _Atomic uint32_t head;
-    _Atomic uint32_t tail;
-    uint32_t capacity;
-    uint32_t elem_size;
-} ffi_queue_header_t;
+void* zeroipc_raw_peer_open(int fd) {
+    zipc_peer_t* me = calloc(1, sizeof(*me));
+    if (me) zipc_peer_open(me, fd);
+    return me;
+}
 
-_Static_assert(sizeof(ffi_queue_header_t) == 16, "Queue header must be 16 bytes");
+void zeroipc_raw_peer_close(void* peer) {
+    if (!peer) return;
+    zipc_peer_close(peer);
+    free(peer);
+}
 
-static inline int q_validate(ffi_queue_header_t* h, uint32_t elem_size) {
-    if (h->capacity == 0 || h->elem_size == 0) return FFI_INVALID;
-    /* Wrap-safety requires a power-of-two capacity: the slot mapping
-     * (counter % capacity) is only correct across the 2^32 counter
-     * wraparound when capacity divides 2^32. */
-    if ((h->capacity & (h->capacity - 1)) != 0) return FFI_INVALID;
+/* ============================================================================
+ * Queue (format v3): the shared algorithm in queue_algo.h
+ * ============================================================================ */
+
+static inline zipc_queue_header_t* q_header(void* base, size_t offset) {
+    return (zipc_queue_header_t*)((char*)base + offset);
+}
+
+static inline int q_validate(zipc_queue_header_t* h, uint32_t elem_size) {
+    if (!zipc_queue_header_ok(h)) return FFI_INVALID;
     if (h->elem_size != elem_size) return FFI_MISMATCH;
     return FFI_OK;
 }
 
-static inline ffi_queue_header_t* q_header(void* base, size_t offset) {
-    return (ffi_queue_header_t*)((char*)base + offset);
-}
-
-static inline void* q_data(ffi_queue_header_t* h) {
-    return (char*)h + sizeof(ffi_queue_header_t);
-}
-
-static inline _Atomic uint32_t* q_seqs(ffi_queue_header_t* h) {
-    return (_Atomic uint32_t*)((char*)q_data(h)
-                              + ZIPC_ALIGN8((size_t)h->capacity * h->elem_size));
-}
-
-int zeroipc_raw_queue_push(void* base, size_t offset,
+int zeroipc_raw_queue_push(void* base, size_t offset, const void* peer,
                            const void* value, uint32_t elem_size) {
-    ffi_queue_header_t* h = q_header(base, offset);
+    zipc_queue_header_t* h = q_header(base, offset);
     int rc = q_validate(h, elem_size);
     if (rc != FFI_OK) return rc;
-
-    _Atomic uint32_t* seq = q_seqs(h);
-    void* data = q_data(h);
-    uint32_t cap = h->capacity;
-    uint32_t tail, slot;
-    int32_t diff;
-
-    for (;;) {
-        tail = atomic_load_explicit(&h->tail, memory_order_relaxed);
-        slot = tail % cap;
-        uint32_t s = atomic_load_explicit(&seq[slot], memory_order_acquire);
-        diff = (int32_t)(s - tail);
-
-        if (diff == 0) {
-            if (atomic_compare_exchange_weak_explicit(
-                    &h->tail, &tail, tail + 1,
-                    memory_order_relaxed, memory_order_relaxed))
-                break;
-        } else if (diff < 0) {
-            return FFI_FULL;
-        }
-        /* diff > 0: another producer claimed this slot, retry */
-    }
-
-    /* Write data, then publish */
-    memcpy((char*)data + slot * elem_size, value, elem_size);
-    atomic_store_explicit(&seq[slot], tail + 1, memory_order_release);
-    return FFI_OK;
+    return zipc_queue_push(h, peer, value) ? FFI_OK : FFI_FULL;
 }
 
-int zeroipc_raw_queue_pop(void* base, size_t offset,
+int zeroipc_raw_queue_pop(void* base, size_t offset, const void* peer,
                           void* value_out, uint32_t elem_size) {
-    ffi_queue_header_t* h = q_header(base, offset);
+    zipc_queue_header_t* h = q_header(base, offset);
     int rc = q_validate(h, elem_size);
     if (rc != FFI_OK) return rc;
-
-    _Atomic uint32_t* seq = q_seqs(h);
-    void* data = q_data(h);
-    uint32_t cap = h->capacity;
-    uint32_t head, slot;
-    int32_t diff;
-
-    for (;;) {
-        head = atomic_load_explicit(&h->head, memory_order_relaxed);
-        slot = head % cap;
-        uint32_t s = atomic_load_explicit(&seq[slot], memory_order_acquire);
-        diff = (int32_t)(s - (head + 1));
-
-        if (diff == 0) {
-            if (atomic_compare_exchange_weak_explicit(
-                    &h->head, &head, head + 1,
-                    memory_order_relaxed, memory_order_relaxed))
-                break;
-        } else if (diff < 0) {
-            return FFI_EMPTY;
-        }
-    }
-
-    /* Read data, then recycle slot */
-    memcpy(value_out, (char*)data + slot * elem_size, elem_size);
-    atomic_store_explicit(&seq[slot], head + cap, memory_order_release);
-    return FFI_OK;
+    return zipc_queue_pop(h, peer, value_out) ? FFI_OK : FFI_EMPTY;
 }
 
 uint32_t zeroipc_raw_queue_size(void* base, size_t offset) {
-    ffi_queue_header_t* h = q_header(base, offset);
-    uint32_t tail = atomic_load_explicit(&h->tail, memory_order_relaxed);
-    uint32_t head = atomic_load_explicit(&h->head, memory_order_relaxed);
-    return tail - head;
+    return zipc_queue_size(q_header(base, offset));
 }
 
 int zeroipc_raw_queue_empty(void* base, size_t offset) {
-    return zeroipc_raw_queue_size(base, offset) == 0;
+    return zipc_queue_empty(q_header(base, offset));
 }
 
 int zeroipc_raw_queue_full(void* base, size_t offset) {
-    ffi_queue_header_t* h = q_header(base, offset);
-    uint32_t tail = atomic_load_explicit(&h->tail, memory_order_relaxed);
-    uint32_t head = atomic_load_explicit(&h->head, memory_order_relaxed);
-    return (tail - head) >= h->capacity;
+    return zipc_queue_full(q_header(base, offset));
 }
 
 /* ============================================================================

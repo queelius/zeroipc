@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "zeroipc.h"
 #include "table_layout.h"
+#include "peer.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -10,7 +11,7 @@
 #include <stdio.h>
 
 #define ZEROIPC_MAGIC 0x5A49504D  /* 'ZIPM' */
-#define ZEROIPC_VERSION 3  /* v3: Treiber Stack layout (see SPECIFICATION.md) */
+#define ZEROIPC_VERSION 3  /* v3: new Stack and Queue layouts (see SPECIFICATION.md) */
 #define MAX_NAME_SIZE 32
 #define DEFAULT_ENTRIES 64
 
@@ -22,6 +23,7 @@ struct zeroipc_memory {
     char* name;
     size_t max_entries;
     int last_error;
+    zipc_peer_t peer;
 };
 
 /* Calculate table size */
@@ -66,8 +68,9 @@ zeroipc_memory_t* zeroipc_memory_create(const char* name, size_t size, size_t ma
     mem->size = size;
     mem->max_entries = max_entries;
     
-    /* Open shared memory */
-    mem->fd = shm_open(name, O_CREAT | O_RDWR, 0666);
+    /* Never take over an existing segment: programs may be using it, perhaps
+     * in another format. The caller sees errno == EEXIST. */
+    mem->fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
     if (mem->fd == -1) {
         mem->last_error = ZEROIPC_ERROR_OPEN;
         free(mem->name);
@@ -98,6 +101,7 @@ zeroipc_memory_t* zeroipc_memory_create(const char* name, size_t size, size_t ma
     
     /* Initialize table */
     init_table(mem);
+    zipc_peer_open(&mem->peer, mem->fd);
     
     return mem;
 }
@@ -150,6 +154,7 @@ zeroipc_memory_t* zeroipc_memory_open(const char* name) {
         header->next_offset > header->memory_size) {
         goto fail;
     }
+    zipc_peer_open(&mem->peer, mem->fd);
     
     return mem;
 
@@ -166,6 +171,7 @@ fail:
 void zeroipc_memory_close(zeroipc_memory_t* mem) {
     if (!mem) return;
     
+    zipc_peer_close(&mem->peer);
     if (mem->base && mem->base != MAP_FAILED) {
         munmap(mem->base, mem->size);
     }
@@ -176,6 +182,10 @@ void zeroipc_memory_close(zeroipc_memory_t* mem) {
     
     free(mem->name);
     free(mem);
+}
+
+const zipc_peer_t* zipc_memory_peer(const zeroipc_memory_t* mem) {
+    return &mem->peer;
 }
 
 /* Unlink shared memory */

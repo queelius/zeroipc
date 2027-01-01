@@ -28,7 +28,14 @@ typedef enum {
 typedef struct zeroipc_memory zeroipc_memory_t;
 typedef struct zeroipc_array zeroipc_array_t;
 
-/* Memory management */
+/* Memory management.
+ *
+ * create makes a new segment. If the name exists already it returns NULL with
+ * errno EEXIST: other programs may still be using that segment, and may have
+ * been built for another format. Open it, or unlink the name first.
+ *
+ * Do not close this library's file descriptors yourself. One of them carries
+ * the lock that shows other processes that this one is still there. */
 zeroipc_memory_t* zeroipc_memory_create(const char* name, size_t size, size_t max_entries);
 zeroipc_memory_t* zeroipc_memory_open(const char* name);
 void zeroipc_memory_close(zeroipc_memory_t* mem);

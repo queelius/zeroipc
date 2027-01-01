@@ -13,6 +13,10 @@
  *  -1 = full (push) or empty (pop/top)
  *  -2 = elem_size mismatch
  *  -3 = invalid header (capacity/elem_size is 0)
+ *
+ * The queue also needs to know who is calling: a peer, opened once per mapped
+ * segment from its file descriptor and closed with it. A forked child may go
+ * on using its parent's pointer; it stands for the child there.
  */
 
 #include <stdint.h>
@@ -22,10 +26,13 @@
 extern "C" {
 #endif
 
-/* Queue (Vyukov bounded MPMC) */
-int zeroipc_raw_queue_push(void* base, size_t offset,
+void* zeroipc_raw_peer_open(int fd);   /* NULL if out of memory */
+void zeroipc_raw_peer_close(void* peer);
+
+/* Queue (format v3) */
+int zeroipc_raw_queue_push(void* base, size_t offset, const void* peer,
                            const void* value, uint32_t elem_size);
-int zeroipc_raw_queue_pop(void* base, size_t offset,
+int zeroipc_raw_queue_pop(void* base, size_t offset, const void* peer,
                           void* value_out, uint32_t elem_size);
 uint32_t zeroipc_raw_queue_size(void* base, size_t offset);
 int zeroipc_raw_queue_empty(void* base, size_t offset);

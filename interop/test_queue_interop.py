@@ -14,6 +14,7 @@ Run from anywhere: python3 interop/test_queue_interop.py
 """
 
 import os
+import signal
 import struct
 import subprocess
 import sys
@@ -62,8 +63,9 @@ def main():
 
         def die(language, command):
             process = start(language, command)
-            process.communicate(timeout=60)
-            assert process.returncode != 0, (language, command, "did not die")
+            _, err = process.communicate(timeout=60)
+            # Go turns the signal into an exit with code 2; 1 is an ordinary error.
+            assert process.returncode in (-signal.SIGSEGV, 2), (language, command, process.returncode, err)
 
         for sender in peers:
             for receiver in peers:

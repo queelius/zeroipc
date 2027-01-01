@@ -22,14 +22,14 @@ CONSTANTS Senders, Receivers,
 NIL == -1
 TORN == <<"torn", 0>>
 NoSlot == [turn |-> 0, node |-> NIL]                \* resting values of local variables
-NoNode == [turn |-> 0, state |-> "free", peer |-> NIL]
+Free   == [turn |-> 0, state |-> "free", peer |-> NIL]
 Procs == Senders \cup Receivers
 
 (* --algorithm Queue
 variables
   head = 0, tail = 0,
   slot = [x \in 0..Cap-1 |-> [turn |-> x, node |-> NIL]],
-  node = [x \in 0..Cap-1 |-> [turn |-> 0, state |-> "free", peer |-> NIL]],
+  node = [x \in 0..Cap-1 |-> Free],
   data = [x \in 0..Cap-1 |-> TORN],
   dead = {},
   fifo = << >>;     \* what the queue should hold; changes where push and pop take effect
@@ -38,7 +38,6 @@ define
   \* The kernel's answer: nobody holds this lock any more.
   Gone(k) == \A p \in Procs : Number[p] = k => p \in dead
   Linked(word, x) == slot[word.turn % Cap] = [turn |-> word.turn + 1, node |-> x]
-  Free(turn) == [turn |-> turn, state |-> "free", peer |-> NIL]
 end define;
 
 macro advance(counter, from) begin
@@ -46,7 +45,7 @@ macro advance(counter, from) begin
 end macro;
 
 process Sender \in Senders
-variables done = 0, t = 0, s = NoSlot, w = NoNode, n = NIL, i = 0, reclaimed = FALSE;
+variables done = 0, t = 0, s = NoSlot, w = Free, n = NIL, i = 0, reclaimed = FALSE;
 begin
 Push:
   while done < Pushes do
@@ -68,7 +67,7 @@ Occupied:
 GiveUp:
         if n /= NIL then
           assert node[n].peer = Number[self];
-          node[n] := Free(node[n].turn);
+          node[n] := Free;
         end if;
         goto Finished;
       end if;
@@ -86,7 +85,7 @@ Claim:
 TakeFree:
         if node[(t + i) % Cap] = w then
           n := (t + i) % Cap;
-          node[n] := [turn |-> w.turn, state |-> "held", peer |-> Number[self]];
+          node[n] := [turn |-> 0, state |-> "filling", peer |-> Number[self]];
           goto Write1;
         end if;
       end if;
@@ -103,16 +102,17 @@ Reclaim:
       if w.state /= "free" /\ w.peer /= Number[self] then
 AskKernel:
         if Gone(w.peer) then
+          if w.state = "queued" then
 LookAgain:                                          \* it may have linked before it died
-          if Linked(w, i) then
-            if w.state = "queued" then goto NextNode; end if;
-ReclaimSlot:
+            if Linked(w, i) then goto NextNode; end if;
+          elsif w.state = "taken" then
+ReclaimSlot:                                        \* it may have died before clearing
             if Linked(w, i) then slot[w.turn % Cap] := [turn |-> w.turn + Cap, node |-> NIL]; end if;
 ReclaimHead:
             advance(head, w.turn);
           end if;
 FreeNode:
-          if node[i] = w then node[i] := Free(w.turn); end if;
+          if node[i] = w then node[i] := Free; end if;
         end if;
       end if;
 NextNode:
@@ -139,12 +139,12 @@ MoveTail:
     advance(tail, t);
 Finished:
     done := done + 1;
-    t := 0; s := NoSlot; w := NoNode; n := NIL; i := 0; reclaimed := FALSE;
+    t := 0; s := NoSlot; w := Free; n := NIL; i := 0; reclaimed := FALSE;
   end while;
 end process;
 
 process Receiver \in Receivers
-variables popped = 0, h = 0, f = NoSlot, v = NoNode, got = NIL, want = TORN;
+variables popped = 0, h = 0, f = NoSlot, v = Free, got = NIL, want = TORN;
 begin
 Pop:
   while popped < Pops do
@@ -165,7 +165,7 @@ ReadNode:
     if v.state = "queued" /\ v.turn = h then
 TakeQueued:
       if node[f.node] = v then
-        node[f.node] := [turn |-> h, state |-> "held", peer |-> Number[self]];
+        node[f.node] := [turn |-> h, state |-> "taken", peer |-> Number[self]];
         got := f.node;                              \* pop takes effect
         want := Head(fifo);
         fifo := Tail(fifo);
@@ -181,11 +181,11 @@ Read1:
 Read2:
     assert data[got] = want;
 GiveBack:
-    assert node[got].peer = Number[self] /\ node[got].state = "held";
-    node[got] := Free(h);
+    assert node[got] = [turn |-> h, state |-> "taken", peer |-> Number[self]];
+    node[got] := Free;
 PopDone:
     popped := popped + 1;
-    h := 0; f := NoSlot; v := NoNode; got := NIL; want := TORN;
+    h := 0; f := NoSlot; v := Free; got := NIL; want := TORN;
   end while;
 end process;
 end algorithm; *)
@@ -195,7 +195,6 @@ VARIABLES pc, head, tail, slot, node, data, dead, fifo
 (* define statement *)
 Gone(k) == \A p \in Procs : Number[p] = k => p \in dead
 Linked(word, x) == slot[word.turn % Cap] = [turn |-> word.turn + 1, node |-> x]
-Free(turn) == [turn |-> turn, state |-> "free", peer |-> NIL]
 
 VARIABLES done, t, s, w, n, i, reclaimed, popped, h, f, v, got, want
 
@@ -208,7 +207,7 @@ Init == (* Global variables *)
         /\ head = 0
         /\ tail = 0
         /\ slot = [x \in 0..Cap-1 |-> [turn |-> x, node |-> NIL]]
-        /\ node = [x \in 0..Cap-1 |-> [turn |-> 0, state |-> "free", peer |-> NIL]]
+        /\ node = [x \in 0..Cap-1 |-> Free]
         /\ data = [x \in 0..Cap-1 |-> TORN]
         /\ dead = {}
         /\ fifo = << >>
@@ -216,7 +215,7 @@ Init == (* Global variables *)
         /\ done = [self \in Senders |-> 0]
         /\ t = [self \in Senders |-> 0]
         /\ s = [self \in Senders |-> NoSlot]
-        /\ w = [self \in Senders |-> NoNode]
+        /\ w = [self \in Senders |-> Free]
         /\ n = [self \in Senders |-> NIL]
         /\ i = [self \in Senders |-> 0]
         /\ reclaimed = [self \in Senders |-> FALSE]
@@ -224,7 +223,7 @@ Init == (* Global variables *)
         /\ popped = [self \in Receivers |-> 0]
         /\ h = [self \in Receivers |-> 0]
         /\ f = [self \in Receivers |-> NoSlot]
-        /\ v = [self \in Receivers |-> NoNode]
+        /\ v = [self \in Receivers |-> Free]
         /\ got = [self \in Receivers |-> NIL]
         /\ want = [self \in Receivers |-> TORN]
         /\ pc = [self \in ProcSet |-> CASE self \in Senders -> "Push"
@@ -276,7 +275,7 @@ Occupied(self) == /\ pc[self] = "Occupied"
                   /\ w' = [w EXCEPT ![self] = node[s[self].node]]
                   /\ IF w'[self].state = "queued" /\ w'[self].turn = t[self] - Cap
                         THEN /\ Assert(Len(fifo) = Cap, 
-                                       "Failure of assertion at line 67, column 9.")
+                                       "Failure of assertion at line 66, column 9.")
                              /\ pc' = [pc EXCEPT ![self] = "GiveUp"]
                         ELSE /\ pc' = [pc EXCEPT ![self] = "SettleSlot"]
                   /\ UNCHANGED << head, tail, slot, node, data, dead, fifo, 
@@ -286,8 +285,8 @@ Occupied(self) == /\ pc[self] = "Occupied"
 GiveUp(self) == /\ pc[self] = "GiveUp"
                 /\ IF n[self] /= NIL
                       THEN /\ Assert(node[n[self]].peer = Number[self], 
-                                     "Failure of assertion at line 70, column 11.")
-                           /\ node' = [node EXCEPT ![n[self]] = Free(node[n[self]].turn)]
+                                     "Failure of assertion at line 69, column 11.")
+                           /\ node' = [node EXCEPT ![n[self]] = Free]
                       ELSE /\ TRUE
                            /\ node' = node
                 /\ pc' = [pc EXCEPT ![self] = "Finished"]
@@ -338,7 +337,7 @@ NextFree(self) == /\ pc[self] = "NextFree"
 TakeFree(self) == /\ pc[self] = "TakeFree"
                   /\ IF node[(t[self] + i[self]) % Cap] = w[self]
                         THEN /\ n' = [n EXCEPT ![self] = (t[self] + i[self]) % Cap]
-                             /\ node' = [node EXCEPT ![n'[self]] = [turn |-> w[self].turn, state |-> "held", peer |-> Number[self]]]
+                             /\ node' = [node EXCEPT ![n'[self]] = [turn |-> 0, state |-> "filling", peer |-> Number[self]]]
                              /\ pc' = [pc EXCEPT ![self] = "Write1"]
                         ELSE /\ pc' = [pc EXCEPT ![self] = "NextFree"]
                              /\ UNCHANGED << node, n >>
@@ -375,17 +374,29 @@ NextNode(self) == /\ pc[self] = "NextNode"
 
 AskKernel(self) == /\ pc[self] = "AskKernel"
                    /\ IF Gone(w[self].peer)
-                         THEN /\ pc' = [pc EXCEPT ![self] = "LookAgain"]
+                         THEN /\ IF w[self].state = "queued"
+                                    THEN /\ pc' = [pc EXCEPT ![self] = "LookAgain"]
+                                    ELSE /\ IF w[self].state = "taken"
+                                               THEN /\ pc' = [pc EXCEPT ![self] = "ReclaimSlot"]
+                                               ELSE /\ pc' = [pc EXCEPT ![self] = "FreeNode"]
                          ELSE /\ pc' = [pc EXCEPT ![self] = "NextNode"]
                    /\ UNCHANGED << head, tail, slot, node, data, dead, fifo, 
                                    done, t, s, w, n, i, reclaimed, popped, h, 
                                    f, v, got, want >>
 
+FreeNode(self) == /\ pc[self] = "FreeNode"
+                  /\ IF node[i[self]] = w[self]
+                        THEN /\ node' = [node EXCEPT ![i[self]] = Free]
+                        ELSE /\ TRUE
+                             /\ node' = node
+                  /\ pc' = [pc EXCEPT ![self] = "NextNode"]
+                  /\ UNCHANGED << head, tail, slot, data, dead, fifo, done, t, 
+                                  s, w, n, i, reclaimed, popped, h, f, v, got, 
+                                  want >>
+
 LookAgain(self) == /\ pc[self] = "LookAgain"
                    /\ IF Linked(w[self], i[self])
-                         THEN /\ IF w[self].state = "queued"
-                                    THEN /\ pc' = [pc EXCEPT ![self] = "NextNode"]
-                                    ELSE /\ pc' = [pc EXCEPT ![self] = "ReclaimSlot"]
+                         THEN /\ pc' = [pc EXCEPT ![self] = "NextNode"]
                          ELSE /\ pc' = [pc EXCEPT ![self] = "FreeNode"]
                    /\ UNCHANGED << head, tail, slot, node, data, dead, fifo, 
                                    done, t, s, w, n, i, reclaimed, popped, h, 
@@ -410,16 +421,6 @@ ReclaimHead(self) == /\ pc[self] = "ReclaimHead"
                      /\ UNCHANGED << tail, slot, node, data, dead, fifo, done, 
                                      t, s, w, n, i, reclaimed, popped, h, f, v, 
                                      got, want >>
-
-FreeNode(self) == /\ pc[self] = "FreeNode"
-                  /\ IF node[i[self]] = w[self]
-                        THEN /\ node' = [node EXCEPT ![i[self]] = Free(w[self].turn)]
-                        ELSE /\ TRUE
-                             /\ node' = node
-                  /\ pc' = [pc EXCEPT ![self] = "NextNode"]
-                  /\ UNCHANGED << head, tail, slot, data, dead, fifo, done, t, 
-                                  s, w, n, i, reclaimed, popped, h, f, v, got, 
-                                  want >>
 
 Write1(self) == /\ pc[self] = "Write1"
                 /\ data' = [data EXCEPT ![n[self]] = TORN]
@@ -465,7 +466,7 @@ Finished(self) == /\ pc[self] = "Finished"
                   /\ done' = [done EXCEPT ![self] = done[self] + 1]
                   /\ t' = [t EXCEPT ![self] = 0]
                   /\ s' = [s EXCEPT ![self] = NoSlot]
-                  /\ w' = [w EXCEPT ![self] = NoNode]
+                  /\ w' = [w EXCEPT ![self] = Free]
                   /\ n' = [n EXCEPT ![self] = NIL]
                   /\ i' = [i EXCEPT ![self] = 0]
                   /\ reclaimed' = [reclaimed EXCEPT ![self] = FALSE]
@@ -478,11 +479,10 @@ Sender(self) == Push(self) \/ ReadTail(self) \/ ReadBack(self)
                    \/ SettleSlot(self) \/ SettleHead(self) \/ Claim(self)
                    \/ NextFree(self) \/ TakeFree(self)
                    \/ StartReclaim(self) \/ Reclaim(self) \/ NextNode(self)
-                   \/ AskKernel(self) \/ LookAgain(self)
+                   \/ AskKernel(self) \/ FreeNode(self) \/ LookAgain(self)
                    \/ ReclaimSlot(self) \/ ReclaimHead(self)
-                   \/ FreeNode(self) \/ Write1(self) \/ Write2(self)
-                   \/ Mark(self) \/ Link(self) \/ MoveTail(self)
-                   \/ Finished(self)
+                   \/ Write1(self) \/ Write2(self) \/ Mark(self)
+                   \/ Link(self) \/ MoveTail(self) \/ Finished(self)
 
 Pop(self) == /\ pc[self] = "Pop"
              /\ IF popped[self] < Pops
@@ -532,7 +532,7 @@ ReadNode(self) == /\ pc[self] = "ReadNode"
 
 TakeQueued(self) == /\ pc[self] = "TakeQueued"
                     /\ IF node[f[self].node] = v[self]
-                          THEN /\ node' = [node EXCEPT ![f[self].node] = [turn |-> h[self], state |-> "held", peer |-> Number[self]]]
+                          THEN /\ node' = [node EXCEPT ![f[self].node] = [turn |-> h[self], state |-> "taken", peer |-> Number[self]]]
                                /\ got' = [got EXCEPT ![self] = f[self].node]
                                /\ want' = [want EXCEPT ![self] = Head(fifo)]
                                /\ fifo' = Tail(fifo)
@@ -581,9 +581,9 @@ Read2(self) == /\ pc[self] = "Read2"
                                want >>
 
 GiveBack(self) == /\ pc[self] = "GiveBack"
-                  /\ Assert(node[got[self]].peer = Number[self] /\ node[got[self]].state = "held", 
+                  /\ Assert(node[got[self]] = [turn |-> h[self], state |-> "taken", peer |-> Number[self]], 
                             "Failure of assertion at line 184, column 5.")
-                  /\ node' = [node EXCEPT ![got[self]] = Free(h[self])]
+                  /\ node' = [node EXCEPT ![got[self]] = Free]
                   /\ pc' = [pc EXCEPT ![self] = "PopDone"]
                   /\ UNCHANGED << head, tail, slot, data, dead, fifo, done, t, 
                                   s, w, n, i, reclaimed, popped, h, f, v, got, 
@@ -593,7 +593,7 @@ PopDone(self) == /\ pc[self] = "PopDone"
                  /\ popped' = [popped EXCEPT ![self] = popped[self] + 1]
                  /\ h' = [h EXCEPT ![self] = 0]
                  /\ f' = [f EXCEPT ![self] = NoSlot]
-                 /\ v' = [v EXCEPT ![self] = NoNode]
+                 /\ v' = [v EXCEPT ![self] = Free]
                  /\ got' = [got EXCEPT ![self] = NIL]
                  /\ want' = [want EXCEPT ![self] = TORN]
                  /\ pc' = [pc EXCEPT ![self] = "Pop"]

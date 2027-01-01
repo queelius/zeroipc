@@ -386,7 +386,7 @@ TEST_F(MemoryBoundaryTest, StressTestMemoryBarriers) {
     }
 }
 // ========== SECTION ALIGNMENT (LAYOUT REGRESSION) ==========
-// The queue's sequence array and the stack's next-link array start at
+// The queue's slots and the stack's next-link array start at
 // header + align8(elem_size * capacity) (header: queue 16, stack 32). These tests
 // recompute that offset from the spec formula and verify, via raw memory
 // reads at the computed address, that the implementation actually placed
@@ -411,17 +411,20 @@ void expect_queue_section_layout(Memory& mem, const std::string& name,
 
     // Spec formula, independent of the implementation's internal pointers
     const size_t side_off = 16 + align_up(sizeof(T) * actual_cap, 8);
-    EXPECT_EQ(size, side_off + actual_cap * sizeof(uint32_t))
+    EXPECT_EQ(size, side_off + 2 * actual_cap * sizeof(uint64_t))
         << "table entry size wrong for elem_size " << sizeof(T);
 
-    // Vyukov invariant: seq[i] == i immediately after creation. Finding
-    // those values at the spec-computed offset proves placement.
+    // Fresh: slot i waits for turn i and holds no node (NIL); the nodes after
+    // the slots are free (0). Finding that at the spec-computed offsets proves
+    // placement.
     const char* base = static_cast<const char*>(mem.base());
     for (size_t i = 0; i < actual_cap; ++i) {
-        uint32_t seq;
-        std::memcpy(&seq, base + offset + side_off + i * 4, 4);
-        EXPECT_EQ(seq, static_cast<uint32_t>(i))
-            << "seq[" << i << "] not at spec offset for elem_size " << sizeof(T);
+        uint64_t slot, node;
+        std::memcpy(&slot, base + offset + side_off + i * 8, 8);
+        std::memcpy(&node, base + offset + side_off + (actual_cap + i) * 8, 8);
+        EXPECT_EQ(slot, uint64_t{i} << 32 | 0xFFFFFFFFu)
+            << "slot " << i << " not at spec offset for elem_size " << sizeof(T);
+        EXPECT_EQ(node, 0u);
     }
 }
 

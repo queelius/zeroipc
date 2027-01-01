@@ -1,5 +1,6 @@
 // ZeroIPC Shared Memory Inspector CLI Tool v3
 // Enhanced with REPL mode and creation/manipulation support
+#include <algorithm>
 #include <iostream>
 #include <iomanip>
 #include <string>
@@ -244,7 +245,8 @@ public:
             std::cout << "Tail: " << hdr->tail << "\n";
             std::cout << "Capacity: " << hdr->capacity << " elements\n";
 
-            uint32_t count = hdr->tail.load() - hdr->head.load();  // counters wrap
+            // The counters wrap, and either may be one behind.
+            const int32_t count = std::max(0, static_cast<int32_t>(hdr->tail.load() - hdr->head.load()));
             std::cout << "Current Items: " << count << "\n";
             std::cout << "Fill: " << std::fixed << std::setprecision(1)
                       << (100.0 * count / hdr->capacity) << "%\n";

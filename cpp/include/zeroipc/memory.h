@@ -1,5 +1,6 @@
 #pragma once
 
+#include <zeroipc/detail/peer.h>
 #include <zeroipc/table.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -18,6 +19,9 @@ namespace zeroipc {
  * 
  * This class manages a shared memory segment and its metadata table.
  * The table is always placed at the beginning of the shared memory.
+ *
+ * Do not close its file descriptors yourself. One of them carries the lock
+ * that shows other processes that this one is still there (detail/peer.h).
  */
 class Memory {
 public:
@@ -45,6 +49,7 @@ public:
         // Initialize table
         table_ = std::make_unique<Table>(memory_, max_entries_, size_, owner_);
         max_entries_ = table_->max_entries();  // an opener adopts the creator's value
+        peer_ = std::make_unique<detail::Peer>(fd_);
     }
     
     ~Memory() {
@@ -68,6 +73,7 @@ public:
         , fd_(other.fd_)
         , memory_(other.memory_)
         , table_(std::move(other.table_))
+        , peer_(std::move(other.peer_))
         , owner_(other.owner_) {
         other.fd_ = -1;
         other.memory_ = nullptr;
@@ -91,6 +97,7 @@ public:
             fd_ = other.fd_;
             memory_ = other.memory_;
             table_ = std::move(other.table_);
+            peer_ = std::move(other.peer_);
             owner_ = other.owner_;
             
             // Clear other
@@ -205,6 +212,11 @@ public:
      */
     Table* table() { return table_.get(); }
     const Table* table() const { return table_.get(); }
+
+    /**
+     * Who this process is to the others on the segment
+     */
+    const detail::Peer& peer() const { return *peer_; }
     
     /**
      * Get the size of the shared memory
@@ -291,6 +303,7 @@ private:
     int fd_;
     void* memory_;
     std::unique_ptr<Table> table_;
+    std::unique_ptr<detail::Peer> peer_;  // queues point at it; stays put when Memory moves
     bool owner_;
 };
 

@@ -4,6 +4,8 @@
 #include <thread>
 #include <vector>
 #include <atomic>
+#include <sys/wait.h>
+#include <unistd.h>
 #include "test_config.h"
 
 using namespace zeroipc;
@@ -53,7 +55,6 @@ TEST_F(QueueTest, FullQueue) {
     Queue<int> queue(mem, "small_queue", 3);
     EXPECT_EQ(queue.capacity(), 4);
 
-    // Vyukov-style queue uses all capacity slots (no wasted slot)
     EXPECT_TRUE(queue.push(1));
     EXPECT_TRUE(queue.push(2));
     EXPECT_TRUE(queue.push(3));
@@ -80,38 +81,168 @@ TEST_F(QueueTest, CapacityRoundsUpToPowerOfTwo) {
     EXPECT_EQ(q1000.capacity(), 1024);
 }
 
-// Regression for the 2^32 counter wraparound. head/tail increase
-// monotonically and wrap; with a power-of-two capacity the slot mapping
-// counter % capacity is continuous across the wrap. Seed the counters just
-// below UINT32_MAX (with matching per-slot sequence numbers, seq[pos % cap]
-// = pos) and stream elements across the boundary in FIFO order.
-// Seed head/tail at T0 (a few increments before a boundary of interest) and
-// drive them across it, probing empty and full at every counter position.
+// A slot is empty and full at numbers that differ by one, which the old layout
+// could not tell apart with capacity 1: it took a second message and then hung
+// in pop.
+TEST_F(QueueTest, CapacityOne) {
+    Memory mem(shm_name_, 1024*1024);
+    Queue<int> queue(mem, "one", 1);
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_TRUE(queue.empty());
+        EXPECT_TRUE(queue.push(i));
+        EXPECT_TRUE(queue.full());
+        EXPECT_EQ(queue.size(), 1);
+        EXPECT_FALSE(queue.push(-1));
+        EXPECT_EQ(queue.pop(), i);
+        EXPECT_FALSE(queue.pop().has_value());
+    }
+}
+
+namespace {
+
+// The shared words of a queue of int, at the offsets the specification gives.
+struct Words {
+    static constexpr uint32_t NIL = 0xFFFFFFFFu;
+    enum State : uint32_t { FILLING = 1, QUEUED = 2, TAKEN = 3 };
+
+    Words(Memory& mem, const char* name) {
+        size_t offset = 0, size = 0;
+        EXPECT_TRUE(mem.find(name, offset, size));
+        char* base = static_cast<char*>(mem.base()) + offset;
+        head = reinterpret_cast<std::atomic<uint32_t>*>(base);
+        tail = head + 1;
+        capacity = head[2];
+        data = reinterpret_cast<int*>(base + 16);
+        slot = reinterpret_cast<std::atomic<uint64_t>*>(base + 16 + align_up(sizeof(int) * capacity, 8));
+        node = slot + capacity;
+    }
+    static uint64_t slot_word(uint32_t turn, uint32_t n) { return uint64_t{turn} << 32 | n; }
+    static uint64_t node_word(uint32_t turn, State state, uint32_t peer) {
+        return uint64_t{turn} << 32 | uint32_t{state} << 30 | peer;
+    }
+
+    std::atomic<uint32_t>*head, *tail;
+    std::atomic<uint64_t>*slot, *node;
+    uint32_t capacity;
+    int* data;
+};
+
+// How many messages an empty queue takes. Leaves it empty.
+int room(Queue<int>& queue) {
+    int n = 0;
+    while (queue.push(n)) ++n;
+    EXPECT_EQ(queue.size(), static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) EXPECT_EQ(queue.pop(), i);
+    EXPECT_FALSE(queue.pop().has_value());
+    return n;
+}
+
+enum class StoppedAfter { Claim, Mark, Link, Take, EmptySlot, MoveHead };
+
+} // namespace
+
+// A process that stops between any two steps of push or pop stops nobody else.
+// If it is dead, the others free its node; if it lives, they leave it alone.
+// (c/tests/test_queue_crash.c does this with real processes.)
+TEST_F(QueueTest, StoppedPeerStopsNobody) {
+    constexpr uint32_t NOBODY = 12345;  // a number that no process holds
+    constexpr int MESSAGE = 77;
+    using enum StoppedAfter;
+    for (uint32_t capacity : {1u, 4u})
+        for (auto stopped : {Claim, Mark, Link, Take, EmptySlot, MoveHead})
+            for (bool alive : {false, true}) {
+                SCOPED_TRACE(testing::Message() << "capacity " << capacity << ", stopped after step "
+                             << static_cast<int>(stopped) << (alive ? ", alive" : ", dead"));
+                Memory mem(shm_name_, 1024*1024);
+                Memory other(shm_name_);
+                ASSERT_NE(other.peer().number(), 0u);
+                Queue<int> queue(mem, "q", capacity);
+                Words w(mem, "q");
+
+                // What the others see of a process that got this far.
+                const uint32_t peer = alive ? other.peer().number() : NOBODY;
+                uint64_t held = w.node_word(0, Words::TAKEN, peer);
+                w.data[0] = MESSAGE;
+                if (stopped == Claim) held = w.node_word(0, Words::FILLING, peer);
+                if (stopped == Mark || stopped == Link) held = w.node_word(0, Words::QUEUED, peer);
+                w.node[0] = held;
+                if (stopped >= Link) w.slot[0] = w.slot_word(1, 0);
+                if (stopped >= Take) w.tail->store(1);
+                if (stopped >= EmptySlot) w.slot[0] = w.slot_word(capacity, Words::NIL);
+                if (stopped >= MoveHead) w.head->store(1);
+
+                const bool delivered = stopped == Link;
+                EXPECT_EQ(queue.size(), delivered ? 1u : 0u);
+                EXPECT_EQ(queue.pop(), delivered ? std::optional(MESSAGE) : std::nullopt);
+                const bool holds_node = alive && !delivered;
+                EXPECT_EQ(room(queue), static_cast<int>(capacity - holds_node));
+                if (holds_node) {
+                    EXPECT_EQ(w.node[0], held);
+                }
+            }
+}
+
+// What a process has sent outlives it. Only the node it still held may be
+// freed when a sender runs out of nodes, not the one with its message.
+TEST_F(QueueTest, DeliveredMessageOutlivesItsSender) {
+    constexpr uint32_t NOBODY = 12345;  // a number that no process holds
+    Memory mem(shm_name_, 1024*1024);
+    Queue<int> queue(mem, "q", 2);
+    Words w(mem, "q");
+    w.data[0] = 77;
+    w.node[0] = w.node_word(0, Words::QUEUED, NOBODY);
+    w.slot[0] = w.slot_word(1, 0);
+    w.tail->store(1);
+    w.node[1] = w.node_word(0, Words::FILLING, NOBODY);
+
+    EXPECT_TRUE(queue.push(78));
+    EXPECT_EQ(queue.pop(), 77);
+    EXPECT_EQ(queue.pop(), 78);
+}
+
+// A worker forked with the queue open must count as a process of its own, or
+// what it held when it died stays lost for as long as its parent runs.
+TEST_F(QueueTest, ForkedWorkerDies) {
+    Memory mem(shm_name_, 1024*1024);
+    Queue<int> queue(mem, "q", 1);
+    Words w(mem, "q");
+    const uint32_t parent = mem.peer().number();
+    const pid_t worker = fork();
+    ASSERT_GE(worker, 0);
+    if (worker == 0) {  // stop where a push has claimed its node
+        w.node[0] = w.node_word(0, Words::FILLING, mem.peer().number());
+        _exit(0);
+    }
+    waitpid(worker, nullptr, 0);
+    EXPECT_NE(w.node[0], 0u);
+    EXPECT_EQ(mem.peer().number(), parent);
+    EXPECT_EQ(room(queue), 1);
+}
+
+// Regression for turn wraparound. head/tail increase monotonically and wrap at
+// 2^32; with a power-of-two capacity the slot mapping turn % capacity is
+// continuous across the wrap. Seed head/tail at T0 (a few turns before a
+// boundary of interest, with matching slots) and drive them across it, probing
+// empty and full at every turn.
 static void stream_across_counter(const std::string& shm_name, uint32_t T0) {
     Memory mem(shm_name, 1024*1024);
     constexpr uint32_t CAP = 8;
     Queue<uint32_t> queue(mem, "wrap_queue", CAP);
     ASSERT_EQ(queue.capacity(), CAP);
 
-    size_t offset = 0, size = 0;
-    ASSERT_TRUE(mem.find("wrap_queue", offset, size));
-    char* base = static_cast<char*>(mem.base()) + offset;
-    auto* head = reinterpret_cast<std::atomic<uint32_t>*>(base);
-    auto* tail = reinterpret_cast<std::atomic<uint32_t>*>(base + 4);
-    auto* seq = reinterpret_cast<std::atomic<uint32_t>*>(
-        base + 16 + align_up(sizeof(uint32_t) * CAP, 8));
-
-    head->store(T0);
+    Words w(mem, "wrap_queue");
+    auto* tail = w.tail;
+    w.head->store(T0);
     tail->store(T0);
     for (uint32_t k = 0; k < CAP; ++k) {
-        uint32_t pos = T0 + k;  // wraps through 0
-        seq[pos % CAP].store(pos);
+        const uint32_t turn = T0 + k;  // wraps through 0
+        w.slot[turn % CAP].store(w.slot_word(turn, Words::NIL));
     }
 
     uint32_t next_in = 0, next_out = 0;
 
     // Step head across T0 + 4 one position at a time, probing "empty" at
-    // each step (pop's diff compares an unpublished seq with head + 1).
+    // each step (pop compares the turn of an empty slot with head).
     for (uint32_t i = 0; i < CAP; ++i) {
         EXPECT_FALSE(queue.pop().has_value()) << "empty probe " << i;
         ASSERT_TRUE(queue.push(next_in++));
@@ -121,7 +252,7 @@ static void stream_across_counter(const std::string& shm_name, uint32_t T0) {
     }
 
     // Keep the queue full while stepping tail one position at a time,
-    // probing "full" at each step (push's diff compares a stale seq with tail).
+    // probing "full" at each step (push compares the turn of a full slot with tail).
     for (uint32_t i = 0; i < CAP; ++i) {
         ASSERT_TRUE(queue.push(next_in++));
     }
@@ -160,8 +291,7 @@ TEST_F(QueueTest, WraparoundAt2To32) {
     stream_across_counter(shm_name_, 0xFFFFFFFCu);
 }
 
-// At 2^31 the counters change sign when viewed as int32. The seq/counter
-// difference must be taken in unsigned arithmetic and then reinterpreted;
+// At 2^31 the turns change sign when viewed as int32. Their difference must be taken in unsigned arithmetic and then reinterpreted;
 // subtracting two int32 values overflows here (undefined behaviour).
 TEST_F(QueueTest, WraparoundAt2To31) {
     stream_across_counter(shm_name_, 0x7FFFFFFCu);

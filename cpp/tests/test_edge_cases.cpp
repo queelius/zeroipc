@@ -24,7 +24,7 @@ protected:
 
 TEST_F(EdgeCaseTest, QueueSingleElement) {
     Memory mem("/test_edge", 1024*1024);
-    Queue<int> queue(mem, "single", 1); // Minimum useful size (Vyukov queue uses all slots)
+    Queue<int> queue(mem, "single", 1); // Minimum useful size (all slots are used)
 
     // Single element operations
     EXPECT_TRUE(queue.empty());
@@ -81,7 +81,7 @@ TEST_F(EdgeCaseTest, QueueWrapAroundStress) {
 
     // Repeatedly fill and empty to test wrap-around
     for (int round = 0; round < 100; round++) {
-        // Fill to capacity (Vyukov queue uses all slots)
+        // Fill to capacity (all slots are used)
         for (int i = 0; i < cap; i++) {
             EXPECT_TRUE(queue.push(round * 100 + i));
         }

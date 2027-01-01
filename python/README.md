@@ -2,11 +2,13 @@
 
 ## Overview
 
-Pure Python implementation of the ZeroIPC shared memory protocol. This is not a binding to C++ code - it's a standalone implementation that follows the same binary specification.
+Python implementation of the ZeroIPC shared memory protocol. This is not a binding to C++ code - it's a standalone implementation that follows the same binary specification.
+
+`Queue`, `Stack` and `Channel` need `libzeroipc_ffi.so`, because Python has no atomic operations on shared memory. Build it with `make -C c shared`, or set `ZEROIPC_FFI_LIB` to its path. Everything else is pure Python.
 
 ## Features
 
-- **Pure Python**: No compilation required
+- **Mostly pure Python**: Only `Queue`, `Stack` and `Channel` need the small C library
 - **NumPy integration**: Efficient array operations
 - **Duck typing**: Users specify types at runtime
 - **Zero-copy**: Direct memory mapping via mmap

@@ -91,7 +91,7 @@ TEST_F(MemoryBoundaryTest, MaximumQueueCapacity) {
     TestStruct ts;
     std::fill(std::begin(ts.data), std::end(ts.data), 'X');
     
-    // Fill to capacity (Vyukov queue uses all capacity slots)
+    // Fill to capacity (all slots are used)
     size_t pushed = 0;
     while (queue.push(ts)) {
         pushed++;
@@ -312,7 +312,7 @@ TEST_F(MemoryBoundaryTest, ConcurrentNearCapacity) {
     Memory mem("/test_boundary", 10 * 1024 * 1024);
     Queue<int> queue(mem, "concurrent", 100); // Small queue (rounds to 128)
 
-    // Fill queue to one below actual capacity (Vyukov queue uses all N slots)
+    // Fill queue to one below actual capacity (all N slots are used)
     for (int i = 0; i < static_cast<int>(queue.capacity()) - 1; i++) {
         ASSERT_TRUE(queue.push(i));
     }

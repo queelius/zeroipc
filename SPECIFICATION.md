@@ -59,6 +59,34 @@ The number of table entries is determined when the shared memory is created. The
 table_size = 32 + max_entries * 48
 ```
 
+## Peers
+
+Some structures record which process holds a part of them, so that others can
+take it back once that process is gone. A process is named by a *peer number*,
+in [1, 2^30 - 1]:
+
+- On creating or opening a segment, pick a random number `N` and take an
+  exclusive open-file-description lock (`F_OFD_SETLK`) on byte `N` of the
+  segment's file. If it is taken, pick another. Hold it until the segment is
+  closed.
+- Peer `N` is *gone* if nobody holds a lock on byte `N` (`F_OFD_GETLK`). The
+  kernel drops a lock when its process ends, however it ends, and keeps it while
+  the process is merely stopped. Process ids would not do: they are reused, and
+  they differ between containers.
+- The bytes only name the locks. Nothing is read or written there, and `N` may
+  lie beyond the end of the segment.
+- Take the lock on an open file description of its own, which is never mapped. A
+  mapping keeps its description open, so a forked child would go on holding its
+  dead parent's lock.
+- A forked child must take a number of its own. C, C++ and Python do this inside
+  `fork()`. What the parent held at the fork stays the parent's.
+- Whoever finds a peer gone must also see everything that peer wrote. Linux
+  gives this: both the release of the lock and the question go through the lock
+  list of the file, which has its own spinlock. This holds only if the asker has
+  a lock on the same file, so a process without one must not ask.
+- Number 0 means "no lock could be taken". What a process with number 0 holds is
+  never taken back, and it takes nothing back from others.
+
 ## Data Structure Formats
 
 ### Array Structure
@@ -69,30 +97,106 @@ struct ArrayHeader {
 // Followed by: capacity * element_size bytes of data
 ```
 
-### Queue Structure (Vyukov Bounded MPMC)
+### Queue Structure (Lock-free, format v3)
 ```c
 struct QueueHeader {
-    atomic_uint32_t head;       // 0x00: Head index (monotonically increasing)
-    atomic_uint32_t tail;       // 0x04: Tail index (monotonically increasing)
-    uint32_t capacity;          // 0x08: Number of slots (MUST be a power of two)
+    atomic_uint32_t head;       // 0x00: Turn of the next pop, or a little behind
+    atomic_uint32_t tail;       // 0x04: Turn of the next push, or a little behind
+    uint32_t capacity;          // 0x08: A power of two, in [1, 2^30]
     uint32_t elem_size;         // 0x0C: Element size in bytes
 };
-// Followed by: capacity * elem_size bytes of data
-// Followed by: padding to the next 8-byte boundary (format v2)
-// Followed by: capacity * 4 bytes of per-slot sequence numbers (atomic_uint32_t)
-// Sequence array offset (from header): 16 + align8(capacity * elem_size)
-// Total size: 16 + align8(capacity * elem_size) + capacity * 4
 ```
 
-**Capacity constraint (v2 amendment, 2026-07-10):** `capacity` MUST be a
-power of two. The head/tail counters increase monotonically and wrap at
-2^32; the slot mapping `counter % capacity` is only continuous across that
-wraparound when capacity divides 2^32. Creators round any requested
-capacity up to the next power of two and store the rounded value; readers
-MUST reject a queue whose stored capacity is not a power of two (it was
-written by a pre-amendment implementation and is unsafe near wraparound).
-The Stack has no such constraint: its `top` field is a bounded index, not
-a modular counter.
+With `slots = 16 + align8(capacity * elem_size)`, offsets from the header are:
+
+| Offset | Size | Content |
+|--------|------|---------|
+| `0x00` | 16 | Header |
+| `0x10` | `capacity * elem_size` | `data`: node `n`'s message is at `16 + n * elem_size` |
+| | up to 7 | Padding to the next 8-byte boundary |
+| `slots` | `capacity * 8` | `atomic_uint64_t slot[capacity]` |
+| `slots + capacity * 8` | `capacity * 8` | `atomic_uint64_t node[capacity]` |
+
+Total size: `slots + capacity * 16`.
+
+| Word | Bits 63..32 | Bits 31..30 | Bits 29..0 |
+|------|-------------|-------------|------------|
+| `slot[i]` | turn | node index, or `NIL = 0xFFFFFFFF` (all 32 bits) | |
+| `node[n]` | turn | state: 0 free, 1 filling, 2 queued, 3 taken | peer |
+
+A message lives in a node. Slots put the nodes in order. Pushes and pops are
+each counted in *turns*, from 0 and modulo 2^32, and turn `t` uses slot
+`t % capacity`. Turns are compared by their signed 32-bit difference.
+
+- `slot`: `(t, NIL)` is empty and waits for the push of turn `t`; `(t + 1, n)`
+  holds node `n`, pushed at turn `t`; then `(t + capacity, NIL)`, and so on.
+- `node`: a free node is the word 0. In every other state `peer` is the number
+  of the process that wrote the word last (see *Peers*). The turn of a node
+  being filled is 0.
+
+**Capacity** MUST be a power of two: turns wrap at 2^32, and `t % capacity` is
+only continuous there if capacity divides 2^32. Creators round up and store the
+rounded value. Readers MUST reject any other capacity.
+
+**Initial state.** `slot[i] = (i, NIL)`, `node[n] = 0`, `head = tail = 0`.
+
+**Operations.** Every load is an acquire, and every compare-and-swap (CAS) is
+acquire on failure and acquire-release on success. A CAS that is described
+without an "if" may fail: then another process has done that step already.
+
+- *finish(t, s)*, for a turn that was popped: CAS `slot[t % capacity]` from `s`
+  to `(t + capacity, NIL)`; CAS `head` from `t` to `t + 1`.
+- *back*: load `t = tail` and `s = slot[t % capacity]`.
+  - `s = (t, NIL)`: there is room, at turn `t`.
+  - `s` has a later turn: CAS `tail` from `t` to `t + 1`, and start again.
+  - Otherwise `s` still holds the node of turn `t - capacity`. If that node is
+    queued at that turn, the queue is full. If not, *finish(t - capacity, s)*,
+    and start again.
+- *front*: load `t = head` and `s = slot[t % capacity]`.
+  - The turn of `s` is `t` or earlier: the queue is empty.
+  - The turn of `s` is later than `t + 1`, or `s` holds `NIL`: CAS `head` from
+    `t` to `t + 1`, and start again.
+  - Otherwise load the node in `s`. If it is queued at turn `t`, it is the
+    front. If not, *finish(t, s)*, and start again.
+- *push(v)*:
+  1. Find *back*. If the queue is full, free our node (if we have one) by CAS
+     and report "full".
+  2. If we have no node, claim one: CAS any node from 0 to (0, filling, me),
+     copy `v` into it, and go to 1. If no node is free, *reclaim*, once per
+     push, and go to 1. If there is still none, report "full".
+  3. CAS our node to (t, queued, me). If that fails, the node was reclaimed
+     from us: forget it and go to 1.
+  4. CAS `slot[t % capacity]` from `(t, NIL)` to `(t + 1, n)`. **This is what
+     adds the message.** If it fails, go to 1, keeping the node. If not, CAS
+     `tail` from `t` to `t + 1`.
+- *pop()*:
+  1. Find *front*. If there is none, report "empty".
+  2. CAS its node from the word just loaded to (t, taken, me). **This is what
+     removes the message.** If it fails, go to 1.
+  3. *finish(t, s)*, copy the message out, and CAS the node from (t, taken, me)
+     to 0. If that fails, the node was reclaimed from us and the copy is
+     worthless: go to 1.
+- *reclaim*: for every node that is not free, whose peer is not us, and that is
+  not *linked*: if its peer is gone, **look again whether it is linked**, and if
+  it still is not, CAS it from the word first loaded to 0. A node is linked if
+  it is queued at turn `t` and `slot[t % capacity] = (t + 1, n)`. Without the
+  second look, a message that its sender linked just before it died could be
+  thrown away.
+- *empty* and *full* are *front* and *back*. *size* is the difference of the
+  turns they find, which is exact when nobody else is active.
+
+**Crash behaviour.** No operation waits for another. A process that is killed or
+paused anywhere stops nobody. Everything it leaves undone is finished by the
+others, except for the node it held, and a sender that finds no free node frees
+the nodes of those who are gone. So the capacity comes back too. Lost is at
+most the one message that the process was copying in or out. A message whose
+push had returned is never lost. While a process is paused it keeps its node,
+and the queue has room for one message less.
+
+One case is not covered: a process that is paused between two steps while the
+others make exactly 2^32 turns, or a multiple of that.
+
+`model/` holds the checked model of these steps.
 
 ### Stack Structure (Treiber, Lock-free)
 ```c
@@ -146,7 +250,9 @@ list words, not from `count`.
 **Crash behaviour.** No operation waits for another. A peer that dies
 between its take and its give holds one node that is on neither list: the
 stack loses that node's capacity (and, mid-pop, its item) and remains
-consistent for every other peer.
+consistent for every other peer. The capacity comes back only when the segment
+is recreated: a stack's links do not say who holds a node, so the queue's
+*reclaim* cannot be used here.
 
 ### Map Structure (Lock-free open addressing)
 ```c
@@ -482,6 +588,35 @@ struct SignalState {
 - T must be trivially copyable
 - Common types: int, double, fixed-size structs
 
+## When a Process Is Killed
+
+What the others find after a process was killed in the middle of an operation,
+or while it held a lock or a permit. "Stuck" means until the segment is
+recreated.
+
+| Structure | After the kill |
+|-----------|----------------|
+| Queue, buffered Channel | **Carries on.** Loses at most the message being copied |
+| Ring, Stream | **Carries on.** |
+| Stack, Pool | Carries on, but each kill may cost one place for good |
+| Semaphore | The permit it held is gone. With one permit: stuck |
+| Mutex, Monitor | Stuck, if it held the lock |
+| RWLock | Stuck for writers if it was reading, for everyone if it was writing |
+| Signal | Stuck, if it was killed in `set` or `get` |
+| Barrier | **Wrong, without notice:** if it was killed while waiting, it still counts as arrived, so the others are let through too early |
+| Map, Set | **Wrong, without notice:** if it was killed while writing an entry, that key looks absent and cannot be inserted |
+| Once, Lazy | Stuck, if it was running the initializer |
+| Future | Stuck, if it was setting the value |
+| Channel (unbuffered) | `try_send` can wait forever, if a waiting receiver was killed |
+| Event | `pulse` waits forever, if a waiter was killed |
+| Latch | Waits forever for a count that nobody will make. The same as for a worker that gives up |
+
+If processes can be killed, use the structures in the first rows, or call the
+variants with a timeout where there are any, and recreate the segment when they
+time out. The entries below "Stack, Pool" were measured with the C++ version,
+except Set, Lazy and the writing RWLock, which share the code or the steps of
+their neighbours.
+
 ## Alignment Requirements
 
 - Each structure base is allocated on an 8-byte boundary; `next_offset` in the
@@ -491,7 +626,7 @@ struct SignalState {
   atomic side-array that follows a data block is placed at
   `align8(header_size + elem_size * capacity)`, where
   `align8(n) = (n + 7) & ~7`. This guarantees that data elements and the
-  `atomic_uint32_t` side-arrays (queue sequence numbers, stack links) are
+  atomic side-arrays (64-bit queue slots and nodes, 32-bit stack links) are
   naturally aligned regardless of element size. This is required for correct
   atomic operations and to avoid undefined behavior on strict-alignment targets.
 - **Element alignment is guaranteed up to 8 bytes only.** Element types whose
@@ -515,13 +650,14 @@ struct SignalState {
 Offset   Size    Content
 0x0000   32      Table Header (magic=0x5A49504D, version=3, entries=2, max=64, mem_size=0x10000, next=0x1000)
 0x0020   48      Entry 0: name="sensor_data", offset=0x1000, size=0x2008
-0x0050   48      Entry 1: name="event_queue", offset=0x3008, size=0x0410
+0x0050   48      Entry 1: name="event_queue", offset=0x3008, size=0x0A10
 ...
 0x1000   8       Array Header: capacity=1000
 0x1008   4000    Array Data: 1000 * 4 bytes (float32)
 0x3008   16      Queue Header: head=0, tail=0, capacity=128, elem_size=4
 0x3018   512     Queue Data: 128 * 4 bytes (int32)
-0x3218   512     Queue Sequences: 128 * 4 bytes (per-slot sequence numbers)
+0x3218   1024    Queue Slots: 128 * 8 bytes
+0x3618   1024    Queue Nodes: 128 * 8 bytes
 ```
 
 ## Version History
@@ -533,6 +669,12 @@ Offset   Size    Content
   The header grows from 16 to 32 bytes and the per-slot state array becomes
   a link array. Table format `version` is bumped from 2 to 3; v2 segments
   are rejected.
+  The Queue also gets a new layout (see the Queue section). The v2 Queue
+  reserved a slot by moving `tail` or `head`, then published it; a process
+  killed between those steps stopped the queue for everyone. The per-slot
+  sequence numbers are replaced by 64-bit slots and nodes, and `capacity` may
+  now be 1 (v2 accepted it, but then took a second message and never returned
+  from pop).
   Map and Set (sections added) keep their byte layout but change slot
   semantics: a slot, once claimed, is bound to its key forever, so a DELETED
   slot keeps its key and is never reused by another key (v2 writers did

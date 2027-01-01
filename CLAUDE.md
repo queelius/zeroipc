@@ -68,7 +68,7 @@ make test       # Run tests
 make clean      # Clean artifacts
 ```
 
-The shared library `libzeroipc_ffi.so` is a thin, stateless C11 atomics layer for Python's `_cffi.py` module. It compiles from `c/src/ffi.c` plus the header-only `c/src/stack_algo.h` (the one copy of the Stack algorithm, also used by `c/src/stack.c`), with no dependencies beyond `stdatomic.h` and `string.h`. Self-contained by design so Python can use real cross-process atomics without the C library having any other linkage.
+The shared library `libzeroipc_ffi.so` is a thin, stateless C11 atomics layer for Python's `_cffi.py` module. It compiles from `c/src/ffi.c` and `c/src/peer.c` plus the header-only `c/src/queue_algo.h` and `c/src/stack_algo.h` (the one copy of each algorithm, also used by `c/src/queue.c` and `c/src/stack.c`), with no dependencies beyond the C library. Self-contained by design so Python can use real cross-process atomics without the C library having any other linkage.
 
 ### Python
 ```bash
@@ -80,7 +80,7 @@ make lint         # Run linting (ruff, mypy)
 make format       # Format code (black, isort)
 ```
 
-**C FFI backend (v2.3.0+).** When `libzeroipc_ffi.so` is found, Python's Queue and Stack delegate `push`/`pop`/`top`/`size` to C11 atomic operations via ctypes, giving true cross-process MPMC safety. Without it, Python falls back to pure-Python `struct.pack_into` (SPSC-only across processes, MPMC-only within one interpreter via `threading.Lock`). The fallback is graceful: same API, different guarantees.
+**C FFI backend.** Python's Queue and Stack run the C11 code in `libzeroipc_ffi.so` through ctypes. Without the library they raise `RuntimeError`: Python has no atomic operations on shared memory, and a structure shared with other processes would corrupt silently. Channel uses Queue, so it needs it too.
 
 Library search order in `_cffi.py`:
 1. `ZEROIPC_FFI_LIB` env var (set to `none` to disable, set to a path to use that library)
@@ -104,7 +104,7 @@ cd interop
 ./test_interop.sh          # C++ writes, Python reads
 ./test_reverse_interop.sh  # Python writes, C++ reads
 ./test_go_cpp_interop.sh   # Go/C++ specific interop
-./test_queue_interop.sh    # Cross-language queue exercises
+python3 test_queue_interop.py  # Queue: all 16 pairs of C, C++, Go and Python, with killed processes
 ./test_data_types.sh       # Type matrix interop
 ```
 
@@ -123,15 +123,18 @@ The site is intentionally minimal: 3 pages (landing, Single Machine Thesis, Desi
 
 Two primary algorithms are used across all four language implementations:
 
-### Vyukov bounded MPMC queue (Queue)
+### Crash-tolerant bounded queue (Queue, format v3)
 
-Per-slot sequence numbers, monotonically increasing head/tail (NOT modular indices), one CAS per push or pop. Reference: `cpp/include/zeroipc/queue.h` and `c/src/queue.c`. Key invariants:
+Messages live in nodes, and slots put the nodes in order. The steps are written down in SPECIFICATION.md and, as code, in `c/src/queue_algo.h` (shared by the C library and the FFI), `cpp/include/zeroipc/queue.h` and `go/zeroipc/queue.go`. Key invariants:
 
-- `seq[i]` is initialized to `i`
-- Push CAS-advances `tail`, then writes data, then publishes `seq[slot] = tail + 1`
-- Pop CAS-advances `head`, then reads data, then recycles `seq[slot] = head + capacity`
-- Slot diff `(int32_t)(seq - tail)` uses signed arithmetic to handle uint32 wraparound
-- Capacity MUST be a power of two (2026-07-10 spec amendment): the slot mapping `counter % capacity` is only continuous across the 2^32 counter wraparound when capacity divides 2^32. Creators round requested capacities up (`Queue(mem, name, 100)` gives `capacity() == 128`); open paths reject non-power-of-two capacities. Wraparound regression tests seed head/tail near UINT32_MAX and stream across the boundary (`WraparoundAt2To32` in each language's queue tests)
+- push = claim a free node, copy the message in, mark it queued at turn `t`, link it into `slot[t % capacity]` with one CAS. pop = turn the front node from queued to taken with one CAS, copy out, free the node. Both copies happen while nobody else waits
+- Whatever a process leaves undone (moving `head` or `tail`, emptying a slot), the next one finishes. All a dead process can leave behind is the node it held, which carries its peer number. A sender that finds no free node frees those whose peers are gone
+- *Reclaim must look at the slot a second time after it knows the peer is dead.* Without that a delivered message can be lost
+- A peer number is a random number whose byte the process has locked in the segment's file (`c/src/peer.c`, `cpp/include/zeroipc/detail/peer.h`, `go/zeroipc/peer_linux.go`). The lock is on a file description of its own, never the mapped one, and a forked child takes its own
+- Turns wrap at 2^32 and are compared by signed difference. Capacity MUST be a power of two, or `turn % capacity` jumps at the wrap. Creators round up (`Queue(mem, name, 100)` gives `capacity() == 128`); open paths reject anything else
+- Tests: `c/tests/test_queue_crash.c` stops a real process at every step; the other languages write the same states into shared memory; `interop/test_queue_interop.py` kills processes in every pair of languages
+
+**Before changing a step, change the model and run it.** `model/Queue.tla` (TLA+, `model/run.sh`) checks the algorithm with killed and paused processes, `model/genmc/` checks the memory orders of `queue_algo.h` itself. The first draft of this algorithm lost a message, and only the model showed it.
 
 ### Treiber stack (Stack, format v3)
 
@@ -143,7 +146,9 @@ Two Treiber lists over one node array: `head` (items, top first) and `free` (unu
 - `count` is incremented before linking and decremented after unlinking, so `size()` never undercounts; empty/full come from the list words
 - `StackTest.MPMCConservesEveryItem` oversubscribes the CPUs with busy threads so workers get descheduled mid-operation; the v2 slot-state stack lost items there in 4 of 5 runs
 
-When changing either algorithm, the change must be applied consistently across all four languages AND the FFI Python uses (`c/src/ffi.c` keeps its own Queue copy; the Stack is shared through `c/src/stack_algo.h`).
+- A node stranded by a dead peer stays lost until the segment is recreated. The queue's reclaiming does not carry over: a node on neither list has no record of who took it, and nothing that could tell a dead peer's node from one in use
+
+When changing either algorithm, the change must be applied consistently in C (which Python uses too), C++ and Go.
 
 ### Slot-bound open addressing (Map, Set)
 
@@ -296,6 +301,8 @@ These are hand-rolled `iostream` benchmarks, not Google Benchmark. They have no 
 ## Recent Changes
 
 ### Unreleased (format v3)
+- **Queue survives killed and paused processes** (issue #2) in all four languages: new layout, peers, `model/`. Capacity 1 works. Python's Queue now needs `libzeroipc_ffi.so`. What the other structures do after a kill is listed in SPECIFICATION.md, "When a Process Is Killed".
+- **C: `zeroipc_memory_create` refuses a name that exists** (NULL, `errno == EEXIST`). It used to overwrite a segment that another program might be using. C++, Go and Python still replace it: they unlink the old segment, and programs that have it open keep the old one.
 - **Stack rewritten as a Treiber stack** in all four languages and the FFI (32-byte header, link array instead of slot states); table version 3, v2 segments rejected. The v2 stack could orphan items when a peer was descheduled between reserving `top` and claiming its slot.
 - **Open paths validate layouts** in all languages: the table's stored `max_entries`/`memory_size` are authoritative and checked against the mapping; Queue/Stack capacities are checked against their table entry. Queue's signed slot diff fixed (UB at the 2^31 counter boundary).
 - **Once** retries after a throwing initializer (the flag returns to pending); **Signal** holds its mutex via RAII; **Future** publishes the error message before the ERROR state.

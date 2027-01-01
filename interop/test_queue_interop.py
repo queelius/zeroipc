@@ -7,10 +7,14 @@ each dies in the middle of copying a message, and the sender's language has to
 get both places back: it must see which processes are gone, and agree on what
 they left behind, whatever language they were written in.
 
+Last, each must refuse a segment of another format: taking a v2 queue for a
+v3 one would corrupt it.
+
 Run from anywhere: python3 interop/test_queue_interop.py
 """
 
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -79,6 +83,22 @@ def main():
                     if os.path.exists("/dev/shm" + SHM):
                         os.unlink("/dev/shm" + SHM)
                 print(f"{sender} -> {receiver}: passed")
+
+        for language in peers:
+            try:
+                finish(start(language, "create"))
+                with open("/dev/shm" + SHM, "r+b") as segment:
+                    segment.seek(4)  # the table's version
+                    assert segment.read(4) == struct.pack("<I", 3)
+                    segment.seek(4)
+                    segment.write(struct.pack("<I", 2))
+                refused = start(language, "fill")
+                out, _ = refused.communicate(timeout=60)
+                assert refused.returncode != 0 and out == "", (language, "opened a v2 segment", out)
+            finally:
+                if os.path.exists("/dev/shm" + SHM):
+                    os.unlink("/dev/shm" + SHM)
+            print(f"{language}: refuses v2")
 
 
 if __name__ == "__main__":

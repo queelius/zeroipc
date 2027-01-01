@@ -100,7 +100,7 @@ TEST_F(CoverageTest, QueueComprehensive) {
     EXPECT_EQ(q.capacity(), 16);  // requested 10, rounded up (wrap-safety)
     EXPECT_FALSE(q.pop().has_value());
     
-    // Vyukov-style queue uses all N slots (no wasted sentinel slot)
+    // The queue uses all N slots (no wasted sentinel slot)
 
     // Fill queue to full capacity
     const int cap = static_cast<int>(q.capacity());

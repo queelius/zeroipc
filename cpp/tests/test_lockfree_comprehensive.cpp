@@ -44,7 +44,7 @@ TEST_F(LockFreeTest, QueueBasicCorrectness) {
     EXPECT_EQ(*val, 42);
     EXPECT_TRUE(q.empty());
     
-    // Test fill to capacity (Vyukov queue uses all N slots; the requested
+    // Test fill to capacity (the queue uses all N slots; the requested
     // 100 rounds up to 128 for wrap-safety)
     const int qcap = static_cast<int>(q.capacity());
     for (int i = 0; i < qcap; i++) {
@@ -395,7 +395,7 @@ TEST_F(LockFreeTest, EdgeCases) {
         EXPECT_EQ(val->checksum, 0xDEADBEEF);
     }
     
-    // Test minimum size queue (Vyukov queue uses all N slots)
+    // Test minimum size queue (the queue uses all N slots)
     {
         Memory shm("/test_lockfree_min", 1 * 1024 * 1024);
         Queue<int> q(shm, "min_queue", 2);  // Minimum viable queue

@@ -2,6 +2,14 @@
 
 Zero-copy data sharing between processes in C++, Python, Go, and C. No serialization, no bindings — parallel native implementations of the same binary format.
 
+## Upgrading to Format v3 (not released yet)
+
+- **Upgrade every program that shares a segment together**, then recreate the segments. Old and new programs refuse each other's segments.
+- **C:** `zeroipc_memory_create` now fails with `errno == EEXIST` if the name exists. Call `zeroipc_memory_unlink` first, or open the segment instead. C++, Go and Python replace the old segment, and programs that still have it open keep talking to the old one.
+- **Python:** `Queue`, `Stack` and `Channel` need the native library (`make -C c shared`).
+- **Queues survive killed processes.** For that the library keeps one more file descriptor per open segment. Don't close descriptors you did not open. [What the other structures do after a kill](SPECIFICATION.md#when-a-process-is-killed)
+- A new process made with a raw `clone()` system call, which bypasses `fork()`, must open the segment itself.
+
 ## What's New (v2.2.0)
 
 - Fixed critical concurrency bugs in lock-free Queue and Stack (head/tail confusion, fence placement)
@@ -39,7 +47,7 @@ fmt.Println(temps.Get(0))  // 23.5
 
 ## Data Structures
 
-**Core** — Array, Queue (lock-free MPMC), Stack (lock-free), Ring, Map (lock-free), Set, Pool, Table
+**Core** — Array, Queue (lock-free MPMC, survives killed processes), Stack (lock-free), Ring, Map (lock-free), Set, Pool, Table
 
 **Sync** — Semaphore, Mutex, RWLock, Monitor, Barrier, Latch, Once, Event, Signal
 
@@ -65,7 +73,7 @@ Key design choices:
 |----------|-----|------------|
 | [C++](cpp/) | `cpp/` | Header-only, C++23 templates, RAII |
 | [Go](go/) | `go/` | Go 1.21+ generics, CLI tool |
-| [Python](python/) | `python/` | Pure Python, NumPy integration, mmap |
+| [Python](python/) | `python/` | NumPy integration, mmap; Queue and Stack use a small C library |
 | [C](c/) | `c/` | C99, zero dependencies, static lib |
 
 ## Building and Testing
@@ -85,7 +93,7 @@ cd python && pip install -e . && python -m pytest tests/
 cd c && make && make test
 
 # Cross-language
-cd interop && ./test_interop.sh
+cd interop && ./test_interop.sh && python3 test_queue_interop.py
 cd go && go run ./cmd/interop
 ```
 

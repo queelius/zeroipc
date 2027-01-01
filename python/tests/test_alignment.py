@@ -58,14 +58,16 @@ def test_queue_side_array_at_8_byte_boundary(mem, dtype):
     entry = mem.table.find(name)
     assert entry is not None
 
-    side_off = HEADER_SIZE + spec_align8(elem_size * actual_cap)
-    assert entry.size == side_off + actual_cap * 4
+    slots_off = HEADER_SIZE + spec_align8(elem_size * actual_cap)
+    nodes_off = slots_off + actual_cap * 8
+    assert entry.size == nodes_off + actual_cap * 8
 
-    # Vyukov invariant: seq[i] == i after creation. Finding those values at
-    # the spec-computed offset proves placement.
-    for i in range(actual_cap):
-        seq = struct.unpack_from("<I", mem.data, entry.offset + side_off + i * 4)[0]
-        assert seq == i, f"seq[{i}] not at spec offset for elem_size {elem_size}"
+    # Fresh: slot i waits for turn i and holds no node; every node is free.
+    def words(off):
+        return struct.unpack_from(f"<{actual_cap}Q", mem.data, entry.offset + off)
+
+    assert words(slots_off) == tuple(i << 32 | NIL for i in range(actual_cap))
+    assert words(nodes_off) == (0,) * actual_cap
 
 
 @pytest.mark.parametrize(

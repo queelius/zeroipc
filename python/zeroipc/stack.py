@@ -43,16 +43,6 @@ def _pack(tag: int, node: int) -> int:
     return (tag << 32) | node
 
 
-def _require_ffi() -> None:
-    if not _cffi.AVAILABLE:
-        raise RuntimeError(
-            "zeroipc.Stack needs libzeroipc_ffi.so for cross-process atomic "
-            "operations, and it was not loaded (searched ZEROIPC_FFI_LIB, the "
-            "package directory, the in-tree c/ build, and the system library "
-            "path). Build it with `make -C c shared` or point ZEROIPC_FFI_LIB "
-            "at it.")
-
-
 class Stack(Generic[T]):
     """Lock-free bounded LIFO stack, safe across processes and languages."""
 
@@ -72,7 +62,7 @@ class Stack(Generic[T]):
                 only checked against the stored capacity)
             dtype: Element type (required)
         """
-        _require_ffi()
+        _cffi.require("Stack")
         if dtype is None:
             raise TypeError("dtype is required for Stack")
 

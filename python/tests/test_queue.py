@@ -52,7 +52,7 @@ class TestQueue:
         assert queue.pop() is None
     
     def test_full_queue(self):
-        """Test behavior when queue is full (Vyukov uses all N slots)."""
+        """Test behavior when queue is full."""
         mem = Memory("/test_queue", size=1024*1024)
         # Request 3, get 4 (power-of-two rounding for wrap-safety)
         queue = Queue(mem, "small_queue", capacity=3, dtype=np.int32)
@@ -61,7 +61,7 @@ class TestQueue:
         assert queue.push(1)
         assert queue.push(2)
         assert queue.push(3)
-        assert queue.push(4)  # Vyukov uses all N slots
+        assert queue.push(4)
         assert not queue.push(5)  # Should fail - queue full
 
         assert queue.full()
@@ -72,7 +72,7 @@ class TestQueue:
 
     def test_capacity_rounds_up_to_power_of_two(self):
         """Requested capacities round up so the slot mapping survives the
-        2^32 counter wraparound (capacity must divide 2^32)."""
+        wraparound of the turns at 2^32 (capacity must divide 2^32)."""
         mem = Memory("/test_queue", size=1024*1024)
         assert Queue(mem, "q_p2_1", capacity=1, dtype=np.int32).capacity == 1
         assert Queue(mem, "q_p2_2", capacity=2, dtype=np.int32).capacity == 2
@@ -80,9 +80,9 @@ class TestQueue:
         assert Queue(mem, "q_p2_1000", capacity=1000, dtype=np.int32).capacity == 1024
 
     def test_wraparound_at_2_32(self):
-        """Regression for the 2^32 counter wraparound: seed head/tail just
-        below UINT32_MAX (with matching seq[pos % cap] = pos) and stream
-        elements across the boundary in FIFO order."""
+        """Regression for turn wraparound at 2^32: seed head/tail just below
+        UINT32_MAX (with matching slots) and stream elements across the
+        boundary in FIFO order."""
         import struct
 
         mem = Memory("/test_queue", size=1024*1024)
@@ -92,15 +92,15 @@ class TestQueue:
 
         entry = mem.table.find("wrap32_queue")
         base = entry.offset
-        seq_base = base + 16 + ((4 * cap + 7) & ~7)
+        slots = base + 16 + ((4 * cap + 7) & ~7)
 
         # Position both counters 4 increments before the wrap.
         t0 = 0xFFFFFFFC
         struct.pack_into("<I", mem.data, base, t0)      # head
         struct.pack_into("<I", mem.data, base + 4, t0)  # tail
         for k in range(cap):
-            pos = (t0 + k) & 0xFFFFFFFF  # wraps through 0
-            struct.pack_into("<I", mem.data, seq_base + (pos % cap) * 4, pos)
+            turn = (t0 + k) & 0xFFFFFFFF  # wraps through 0
+            struct.pack_into("<II", mem.data, slots + (turn % cap) * 8, 0xFFFFFFFF, turn)
 
         # Stream 3 full generations through the queue, crossing the wrap.
         next_in = next_out = 0
@@ -117,6 +117,52 @@ class TestQueue:
         tail = struct.unpack_from("<I", mem.data, base + 4)[0]
         assert tail < t0  # counters wrapped past zero
     
+    def test_capacity_one(self):
+        """A slot is empty and full at numbers that differ by one, which the
+        old layout could not tell apart with capacity 1: it took a second
+        message and then hung in pop."""
+        mem = Memory("/test_queue", size=1024*1024)
+        queue = Queue(mem, "one", capacity=1, dtype=np.int32)
+        for i in range(5):
+            assert queue.push(i)
+            assert queue.full() and queue.size() == 1
+            assert not queue.push(-1)
+            assert queue.pop() == i
+            assert queue.pop() is None
+
+    def test_refuses_to_run_without_ffi(self, monkeypatch):
+        """Without real atomics a shared queue would corrupt silently; refuse."""
+        from zeroipc import _cffi
+        mem = Memory("/test_queue", size=64*1024)
+        monkeypatch.setattr(_cffi, "AVAILABLE", False)
+        with pytest.raises(RuntimeError):
+            Queue(mem, "q", capacity=4, dtype=np.int32)
+
+    def test_forked_worker_dies(self):
+        """A worker forked with the queue open must count as a process of its
+        own, or what it held when it died stays lost while its parent runs."""
+        import os
+        import struct
+        mem = Memory("/test_queue", size=64*1024)
+        queue = Queue(mem, "q", capacity=1, dtype=np.int32)
+        assert queue.push(1)
+        node = queue.offset + 16 + 8 + 8  # header, one padded int, one slot
+        parents, = struct.unpack_from("<Q", mem.data, node)
+        worker = os.fork()
+        if worker == 0:  # take the message, and stop before giving the node back
+            queue.pop()
+            queue.push(2)
+            own, = struct.unpack_from("<Q", mem.data, node)
+            queue.pop()
+            struct.pack_into("<Q", mem.data, node, own | 3 << 30)  # taken, by us
+            os._exit(0)
+        os.waitpid(worker, 0)
+        left, = struct.unpack_from("<Q", mem.data, node)
+        assert left & 0x3FFFFFFF not in (0, parents & 0x3FFFFFFF)
+        assert queue.empty()
+        assert queue.push(3)
+        assert queue.pop() == 3
+
     def test_circular_wrap(self):
         """Test circular buffer wrapping."""
         mem = Memory("/test_queue", size=1024*1024)

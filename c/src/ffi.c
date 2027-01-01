@@ -54,7 +54,7 @@ static inline int q_validate(zipc_queue_header_t* h, uint32_t elem_size) {
 int zeroipc_raw_queue_push(void* base, size_t offset, const void* peer,
                            const void* value, uint32_t elem_size) {
     zipc_queue_header_t* h = q_header(base, offset);
-    int rc = q_validate(h, elem_size);
+    int rc = peer ? q_validate(h, elem_size) : FFI_INVALID;
     if (rc != FFI_OK) return rc;
     return zipc_queue_push(h, peer, value) ? FFI_OK : FFI_FULL;
 }
@@ -62,7 +62,7 @@ int zeroipc_raw_queue_push(void* base, size_t offset, const void* peer,
 int zeroipc_raw_queue_pop(void* base, size_t offset, const void* peer,
                           void* value_out, uint32_t elem_size) {
     zipc_queue_header_t* h = q_header(base, offset);
-    int rc = q_validate(h, elem_size);
+    int rc = peer ? q_validate(h, elem_size) : FFI_INVALID;
     if (rc != FFI_OK) return rc;
     return zipc_queue_pop(h, peer, value_out) ? FFI_OK : FFI_EMPTY;
 }

@@ -6,6 +6,8 @@ import os
 import mmap
 from typing import Optional
 
+from . import _cffi
+
 
 class Memory:
     """
@@ -13,6 +15,9 @@ class Memory:
     
     This class manages a shared memory segment and its metadata table.
     The table is always placed at the beginning of the shared memory.
+
+    Do not close its file descriptors yourself. One of them carries the lock
+    that shows other processes that this one is still there (c/src/peer.h).
     """
     
     def __init__(self, name: str, size: int = 0, max_entries: int = 64, table_size: int = None):
@@ -40,6 +45,7 @@ class Memory:
         self.fd = None
         self.mmap = None
         self.table = None
+        self.peer = None
         self.owner = size > 0
         
         if size > 0:
@@ -51,6 +57,7 @@ class Memory:
         from .table import Table
         self.table = Table(memoryview(self.mmap), self.max_entries, self.owner, self.size)
         self.max_entries = self.table.max_entries  # an opener adopts the creator's value
+        self.peer = _cffi.peer_open(self.fd)
     
     def _create(self):
         """Create new shared memory"""
@@ -161,6 +168,9 @@ class Memory:
     
     def close(self):
         """Close the shared memory"""
+        if getattr(self, 'peer', None) is not None:
+            _cffi.peer_close(self.peer)
+            self.peer = None
         # Close table first to release memoryview
         if hasattr(self, 'table') and self.table:
             if hasattr(self.table, 'buffer') and self.table.buffer:
